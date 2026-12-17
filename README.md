@@ -132,3 +132,34 @@ java -jar LangChain4j_NomResolution.jar
 java -jar LangChain4j_NomResolution.jar fsv
 ```
 
+## 🧪 Testing
+
+The test suite (`JUnit 5` + `Mockito`) covers index ranking, stemming, and domain guardrails:
+* **`NomenclatureIndexTest`**: Verifies hybrid IDF + Jaro-Winkler + numeric ranking on complex industrial parts (e.g., `"ТО-28А.02.00.940 Диск Д-260 (резинка+цельная ступица)..."` -> `IdMDM=631679`) and penalization of mismatched drawing/engine codes.
+* **`NomenclatureResolutionServiceTest`**: Verifies end-to-end orchestration, packaging/label conflict guardrails (blocking `"Контрэтикетка Керосин 200 л"` from mapping to `"Керосин КО-200л."` even under LLM `MATCH` hallucinations), and `AUTO_VERIFIED` approval for valid article suffix variants (`DC108-72` -> `DC108-35`).
+
+---
+
+## 📋 Execution Receipt (`exchange/result.yaml`)
+
+Upon completion, the application writes a status receipt for external job schedulers (Airflow / Control-M):
+
+```yaml
+status: "SUCCESS"
+timestamp: "2026-12-17T13:55:00"
+records_upserted: 142
+duration_ms: 18450
+```
+
+---
+
+## 🔍 Stop-Words Discovery (`logs/stop-words-candidates.log`)
+
+During index construction across ~652,000 catalog items, `NomenclatureIndex` exports the top-N highest-frequency tokens with their Document Frequency (`df`) and Inverse Document Frequency (`idf`) in ready-to-copy YAML format:
+
+```yaml
+# Top-30 most frequent catalog tokens (copy-paste candidates to config/stop-words.yml):
+  - "гост"               # df:   84210 (12.92%) | idf: 2.1680
+  - "ту"                 # df:   28900 ( 4.43%) | idf: 3.1592
+```
+
