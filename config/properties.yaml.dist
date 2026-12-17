@@ -1,0 +1,34 @@
+nomenclature:
+  # Default incremental MS SQL source view (32-hour rolling delta)
+  source_view: "[YOUR_MDM_CATALOG].[YOUR_SCHEMA].[NomenclatureWithoutMDMData_CHNG]"
+  # Full historical staging view (triggered via CLI flag: fsv)
+  full_source_view: "[YOUR_MDM_CATALOG].[YOUR_SCHEMA].[NomenclatureWithoutMDMData]"
+
+  # Reference dictionaries and target mapping table
+  tables:
+    goods_dictionary: "[YOUR_MDM_CATALOG].[YOUR_SCHEMA].[MDMNomenclature]"
+    oil_dictionary: "[YOUR_MDM_CATALOG].[YOUR_SCHEMA].[NomenclatureOil]"
+    target_dictionary: "[YOUR_ETL_CATALOG].[YOUR_SCHEMA].[MDM_Nomenclature_Dictionary]"
+
+  # Candidate retrieval & validation thresholds
+  matching:
+    top_k_candidates: 5
+    auto_verify_min_score: 0.78
+    needs_review_min_score: 0.70
+    db_checkpoint_size: 100
+
+  # Database retry boundary constraints (Exponential Backoff with Jitter)
+  db_retry:
+    max_timeout_ms: 60000
+    initial_timeout_ms: 10000
+
+  # Local LLM inference settings (Ollama)
+  llm:
+    base_url: "http://localhost:11434"
+    model_name: "qwen2.5:7b"
+    temperature: 0.1
+    num_ctx: 2048
+    batch_size: 3
+    timeout_seconds: 180
+    max_retries: 2
+
