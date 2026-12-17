@@ -1,6 +1,6 @@
 # LangChain4j_NomResolution
 
-**Automated Master Data Management (MDM) nomenclature resolution service built on Java, LangChain4j, local Ollama inference, and Google Guice.**
+**Hybrid RAG & deterministic-guarded Java 17 / LangChain4j AI service for MDM nomenclature resolution (1C ERP -> MS SQL), combining an in-memory sparse IDF index with Docker Qdrant vector search, Russian stemming, Ollama JSON outputs, and a 5-state dictionary.**
 
 The service maps unstandardized 1C ERP product and fuel names into canonical MDM catalogs (`MDMNomenclature` and `NomenclatureOil`) using an in-memory inverted IDF search index, deterministic domain guardrails, and an **LLM-as-a-Judge** verification pipeline (`qwen2.5:7b`), persisting results into a 5-state governance dictionary (`MDM_Nomenclature_Dictionary`).
 
