@@ -14,7 +14,7 @@ Accounting records from 1C ERP arrive with inconsistent word order, abbreviation
 ### The Solution: Non-Destructive Two-Stage Entity Resolution
 Instead of mutating source views, the service maintains a centralized mapping dictionary (`MDM_Nomenclature_Dictionary`):
 
-1. **Candidate Retrieval (`NomenclatureIndex`)**: Indexes ~652,000 canonical goods (`dbo.MDMNomenclature`) and active fuel items (`MDM.NomenclatureOil`) in memory using an inverted IDF index with lightweight Russian stemming and hybrid lexical/numeric reranking.
+1. **Candidate Retrieval (`NomenclatureIndex` & `QdrantSemanticRetriever`)**: Indexes ~652,000 canonical goods (`dbo.MDMNomenclature`) and active fuel items (`MDM.NomenclatureOil`) in memory using an inverted IDF index with lightweight Russian stemming and hybrid lexical/numeric reranking, paired with dense vector retrieval in Qdrant.
 2. **Deterministic Fast-Paths & Guardrails (`NomenclatureResolutionService`)**: Immediately approves exact normalized matches (`score == 1.0`), discards weak noise below threshold (`REJECTED`), and blocks packaging/label collisions (e.g., preventing `"Контрэтикетка Керосин 200 л"` from matching `"Керосин КО-200л."`).
 3. **LLM-as-a-Judge Verification (`NomenclatureVerifierAgent`)**: Routes borderline candidates to local Ollama (`qwen2.5:7b`) in compact JSON mode to confirm semantic and technical equivalence (`AUTO_VERIFIED`, `NEEDS_REVIEW`, or `REJECTED`).
 4. **Deferred Re-Evaluation**: Records marked `REJECTED` are automatically re-evaluated on subsequent runs so newly created MDM reference items are picked up once available, whereas `MANUALLY_REJECTED` records remain permanently ignored.
@@ -22,7 +22,7 @@ Instead of mutating source views, the service maintains a centralized mapping di
 ### Hybrid RAG Pipeline Overview
 
 1. **Sparse Lexical Retrieval (`NomenclatureIndex`)**: Matches exact article codes, dimensions, and Russian word stems across ~652k catalog records via an in-memory inverted IDF index.
-2. **Dense Semantic Search (`Docker Qdrant`)**: Retrieves semantically similar catalog items using dense embeddings when accounting entries rely on synonyms or non-standard phrasing with low lexical overlap.
+2. **Dense Semantic Search (`Docker Qdrant`)**: Retrieves semantically similar catalog items using dense `bge-m3` embeddings when accounting entries rely on synonyms or non-standard phrasing with low lexical overlap.
 3. **Candidate Fusion & Guardrails**: Merges sparse and dense shortlists, applies packaging/label collision blocks, and routes top candidates to the local Ollama judge (`qwen2.5:7b`).
 
 ```text
@@ -39,23 +39,24 @@ Instead of mutating source views, the service maintains a centralized mapping di
                                                                ▼
                                               [MDM_Nomenclature_Dictionary]
 ```
-
 ### Core Storage Entities
-* **`[KISjoinMDM].[dbo].[MDMNomenclature]`**: Canonical general goods catalog (~651,838 records, mapped to `IdMDM`).
-* **`[KISjoinMDM].[MDM].[NomenclatureOil]`**: Canonical fuel/petroleum catalog (`Actual = 1 AND Deleted = 0`, mapped to `IdMDMNomenclatureOil`).
-* **`[dwbeloil].[dbo].[MDM_Nomenclature_Dictionary]`**: Target resolution dictionary storing `RawName` (PK), `Status`, `IdMDM`, `IdMDMNomenclatureOil` (mutually exclusive; unused side set to `0`), and `CandidateName`.
 
-* ## 🛡 Key Engineering Features
+* **`[1c_catalog].[schema].[MDMNomenclature]`**: Canonical general goods catalog, mapped to `IdMDM`.
+* **`[1c_catalog].[schema].[NomenclatureOil]`**: Canonical fuel/petroleum catalog, mapped to `IdMDMNomenclatureOil`.
+* **Vector Store (Docker Qdrant)**: Cosine vector collection (`mdm_nomenclature`) storing dense `bge-m3` embeddings for semantic candidate lookup.
+* **`[etl_catalog].[schema].[MDM_Nomenclature_Dictionary]`**: Target resolution dictionary storing `RawName` (PK), `Status`, `IdMDM`, `IdMDMNomenclatureOil` (mutually exclusive; unused side set to `0`), and `CandidateName`.
+
+### 🛡 Key Engineering Features
 
 * **5-State Governance Lifecycle (`DictionaryStatus`)**:
   * `AUTO_VERIFIED` — passed fast-path exact match or confirmed by the LLM judge above `auto_verify_min_score`.
   * `NEEDS_REVIEW` — quarantined due to ambiguity or LLM failure fallback; awaits MDM engineer review.
   * `APPROVED` — manually confirmed by an MDM engineer.
-  * `REJECTED` — automated temporary rejection when no canonical match exists yet; **automatically re-evaluated on subsequent runs** to catch newly created MDM catalog items.
+  * `REJECTED` — automated temporary rejection when no canonical match exists yet; automatically re-evaluated on subsequent runs to catch newly created MDM catalog items.
   * `MANUALLY_REJECTED` — permanent manual rejection by an MDM engineer; never re-evaluated automatically.
 * **Lock-Free In-Memory Search Engine (`NomenclatureIndex` & `IndexSnapshot`)**:
   * Indexes ~652,000 goods and fuel items into an immutable `IndexSnapshot` swapped atomically via `volatile`.
-  * Uses a two-stage pipeline: Stage 1 accumulates Inverse Document Frequency (`IDF`) weights across compact primitive `int[]` posting lists (with a soft `CGI` boost when classifier codes match), followed by Stage 2 hybrid reranking (**45%** weighted IDF Dice token overlap + **30%** Jaro-Winkler similarity + **25%** numeric/grade consistency).
+  * Uses a two-stage pipeline: **Stage 1** accumulates Inverse Document Frequency (IDF) weights across compact primitive `int[]` posting lists (with a soft CGI boost when classifier codes match), followed by **Stage 2** hybrid reranking (45% weighted IDF Dice token overlap + 30% Jaro-Winkler similarity + 25% numeric/grade consistency).
 * **Domain-Aware Text Normalization & Stemming (`TextNormalizer`)**:
   * Normalizes case, `ё -> е`, and dimension separators (`12х50` / `12*50` -> `12x50`), preserves decimal dots strictly between digits (`1.5`), splits letter-digit boundaries (`М12х50` -> `м 12 x 50`, `АИ92` -> `аи 92`), and applies lightweight Russian inflectional stemming for Cyrillic words `>= 5` chars (e.g., `"ступица"` / `"ступицы"` -> `"ступиц"`).
 * **Self-Discovering Stop-Word Dictionary (`StopWordsProvider`)**:
@@ -65,57 +66,79 @@ Instead of mutating source views, the service maintains a centralized mapping di
 * **Resilient LLM Inference & Checkpoint Persistence**:
   * Sanitizes quotes and backslashes in raw 1C names before prompt construction, enforces compact JSON responses (`repeatPenalty`, `numPredict`), routes unparseable LLM batches to `NEEDS_REVIEW` fallback instead of dropping candidates, and persists database checkpoints (`db_checkpoint_size`) via `HibernateBatchExecutor` with monotonic-clock exponential backoff and jitter.
 
----
-
-## 📂 Project Structure & Component Responsibilities
+### 📂 Project Structure & Component Responsibilities
 
 ```text
 LangChain4j_NomResolution/
-├── config/                 # External YAML configs, Hibernate XML, and stop-word dictionary
-├── exchange/               # YAML execution status receipts (result.yaml)
-├── logs/                   # Runtime logs (commons.log, p6spy.log, stop-words-candidates.log)
-├── src/
-│   ├── main/
-│   │   ├── java/by/beloil/ai/mdm/
-│   │   │   ├── config/     # AppConfig, AppPathResolver, StopWordsProvider, AIProxyModule
-│   │   │   ├── hibernate/  # HibernateBatchExecutor (batching & exponential backoff)
-│   │   │   ├── llm/        # NomenclatureVerifierAgent & structured JSON DTOs
-│   │   │   ├── model/      # NomenclatureDictEntity, DictionaryStatus, read-only records
-│   │   │   ├── repository/ # NomenclatureRepository (catalog loading, delta + REJECTED union)
-│   │   │   ├── retrieval/  # NomenclatureIndex, TextNormalizer, CandidateMatch, CatalogType
-│   │   │   ├── service/    # NomenclatureResolutionService (pipeline & guardrails)
-│   │   │   └── MainLauncher.java
-│   │   └── resources/      # Log4j2.xml and spy.properties
-│   └── test/
-│       └── java/by/beloil/ai/mdm/
-│           ├── retrieval/  # NomenclatureIndexTest
-│           └── service/    # NomenclatureResolutionServiceTest
-└── pom.xml                 # Maven build descriptor (copies runtime JARs to ../dependencies/)
+|-- config/      # External YAML configs, Hibernate XML, and stop-word dictionary
+|-- exchange/    # YAML execution status receipts (result.yaml)
+|-- logs/        # Runtime logs (commons.log, p6spy.log, stop-words-candidates.log)
+\-- src/main/java/by/beloil/ai/mdm/
+    |-- config/      # AppConfig (incl. QdrantConfig), AppPathResolver, StopWordsProvider, AIProxyModule
+    |-- retrieval/   # NomenclatureIndex, QdrantSemanticRetriever, TextNormalizer, CandidateMatch, CatalogType
+    |-- llm/         # NomenclatureVerifierAgent, VerificationRequest, VerificationBatchResponse
+    |-- model/       # NomenclatureDictEntity, DictionaryStatus, CanonicalGoodsItem, CanonicalOilItem, RawNomenclatureItem
+    |-- repository/  # NomenclatureRepository (catalog loading, delta + REJECTED union)
+    |-- hibernate/   # HibernateBatchExecutor (batching, cache flush/clear & exponential backoff)
+    |-- service/     # NomenclatureResolutionService (hybrid retrieval fusion & guardrails)
+    \-- MainLauncher_Nom.java
 ```
-## 🛠 Tech Stack
+#### Component Responsibilities
 
-* **Core & DI:** Java 17+, Google Guice 7 (`7.0.0`), Lombok
-* **AI & Inference:** LangChain4j (`1.0.0-beta2`), Ollama (`qwen2.5:7b`, JSON mode, LLM-as-a-Judge)
-* **Search & NLP Metrics:** In-Memory Inverted IDF Index, Custom Russian Stemmer, Apache Commons Text (`JaroWinklerSimilarity`)
-* **Persistence & Pooling:** Hibernate ORM 6 (`6.4.4.Final`), HikariCP, MS SQL Server JDBC, P6Spy
-* **Serialization & Logging:** Jackson YAML, Log4j2 / SLF4J
-* **Testing:** JUnit 5 (Jupiter), Mockito
+* **Entry Point**
+  * `MainLauncher_Nom`: CLI orchestrator (default `32h` delta vs. `fsv` full backfill), Guice bootstrap, graceful `SessionFactory` shutdown, and `exchange/result.yaml` receipt writer.
+* **Configuration & DI (`config/`)**
+  * `AppConfig`: Strongly-typed YAML configuration model covering SQL views, matching thresholds, retry budgets, Ollama LLM, and Qdrant settings.
+  * `AIProxyModule`: Google Guice module wiring `AppConfig`, Hibernate `SessionFactory`, `OllamaChatModel` (JSON mode), `OllamaEmbeddingModel`, and `QdrantEmbeddingStore`.
+  * `AppPathResolver`: Resolves external `config/`, `logs/`, and `exchange/` paths consistently across packaged JAR and IDE runs.
+  * `StopWordsProvider`: Loads and normalizes domain stop words from `config/stop-words.yml` with graceful fallback.
+* **Hybrid Retrieval & NLP (`retrieval/`)**
+  * `NomenclatureIndex`: Lock-free in-memory inverted IDF index with `O(1)` exact-match fast-path and multi-factor hybrid reranking (IDF Dice + Jaro-Winkler + numeric Jaccard + CGI boost).
+  * `QdrantSemanticRetriever`: Dense vector search client backed by Docker Qdrant and Ollama embeddings (`bge-m3`), supporting deterministic UUID upserts and graceful degradation.
+  * `TextNormalizer`: Domain-aware normalizer separating letter-digit boundaries (`М12х50` -> `м 12 x 50`), preserving decimal points, and applying light Russian inflectional stemming.
+  * `CandidateMatch` & `CatalogType`: Immutable candidate DTO and catalog discriminator (`GOODS` vs. `OIL`).
+* **LLM-as-a-Judge (`llm/`)**
+  * `NomenclatureVerifierAgent`: Batched LangChain4j judge enforcing strict technical/packaging matching rules, prompt sanitization, and candidate index bounds checking.
+  * `VerificationRequest` & `VerificationBatchResponse`: Structured input/output contracts for deterministic JSON inference.
+* **Orchestration & Persistence (`service/`, `repository/`, `hibernate/`, `model/`)**
+  * `NomenclatureResolutionService`: Coordinates hybrid candidate fusion, fast-path bypasses, LLM batching, packaging/label guardrails, and DB checkpoints.
+  * `NomenclatureRepository`: Native SQL streaming loader for canonical catalogs and delta/`REJECTED` union queries.
+  * `HibernateBatchExecutor`: Transactional batch merge executor with periodic `flush()`/`clear()` and monotonic exponential backoff with jitter.
+  * `NomenclatureDictEntity` & `DictionaryStatus`: JPA entity with mutually exclusive `IdMDM` / `IdMDMNomenclatureOil` invariants and 5-state moderation lifecycle.
 
-## 🚀 Setup & Execution
+### 🛠 Tech Stack
 
-### 1. Prerequisites
-* **Java:** JDK 17+
-* **Build Tool:** Apache Maven 3.8+
-* **Database:** MS SQL Server
-* **LLM Runtime:** Ollama with `qwen2.5:7b` pulled locally (`ollama pull qwen2.5:7b`)
+* **Core & DI**: Java 17+, Google Guice 7 (`7.0.0`), Lombok
+* **AI, Embeddings & Vector DB**: LangChain4j (`1.0.0-beta2`), Ollama (`qwen2.5:7b` LLM-as-a-Judge in JSON mode; `bge-m3` embeddings), Docker Qdrant (`langchain4j-qdrant`, gRPC)
+* **Hybrid Search & NLP Metrics**: In-Memory Inverted IDF Index, Custom Russian Stemmer, Apache Commons Text (`JaroWinklerSimilarity`)
+* **Persistence & Pooling**: Hibernate ORM 6 (`6.4.4.Final`), HikariCP, MS SQL Server JDBC, P6Spy
+* **Serialization & Logging**: Jackson YAML, Log4j2 / SLF4J
+* **Testing**: JUnit 5 (Jupiter), Mockito
 
-### 2. Configuration
+### 🚀 Setup & Execution
+
+#### 1. Prerequisites
+
+* **Java**: JDK 17+
+* **Build Tool**: Apache Maven 3.8+
+* **Database**: MS SQL Server
+* **Vector Database**: Docker with Qdrant (`qdrant/qdrant`)
+* **LLM Runtime**: Ollama with judge and embedding models pulled locally:
+
+```bash
+ollama pull qwen2.5:7b
+ollama pull bge-m3 # or your configured embedding model
+```
+#### 2. Configuration
+
 Copy the template files inside `config/` and remove the `.dist` suffix:
+
 * `config/Hibernate.cfg.xml` — database host, credentials, and HikariCP settings.
-* `config/properties.yaml` — source view names, similarity thresholds, batch sizes, and Ollama URL.
+* `config/properties.yaml` — source view names, similarity thresholds, batch sizes, Qdrant, and Ollama settings.
 * `config/stop-words.yml` — domain stop-word list for token filtering.
 
-### 3. Build & Run
+#### 3. Build & Run
+
 ```bash
 # Run unit tests
 mvn test
@@ -123,22 +146,24 @@ mvn test
 # Package JAR into project root and copy dependencies to ../dependencies/
 mvn clean package
 
+# Start Qdrant vector storage
+docker run -d -p 6333:6333 -p 6334:6334 qdrant/qdrant
+
 # Run incremental mode (32-hour delta + automated REJECTED re-evaluation)
 java -jar LangChain4j_NomResolution.jar
 
-# Run full historical backlog mode (since 2024)
+# Run full historical backfill mode (since 2024)
 java -jar LangChain4j_NomResolution.jar fsv
 ```
 
-## 🧪 Testing
+### 🧪 Testing
 
-The test suite (`JUnit 5` + `Mockito`) covers index ranking, stemming, and domain guardrails:
+The test suite (JUnit 5 + Mockito) covers index ranking, stemming, and domain guardrails:
+
 * **`NomenclatureIndexTest`**: Verifies hybrid IDF + Jaro-Winkler + numeric ranking on complex industrial parts (e.g., `"ТО-28А.02.00.940 Диск Д-260 (резинка+цельная ступица)..."` -> `IdMDM=631679`) and penalization of mismatched drawing/engine codes.
 * **`NomenclatureResolutionServiceTest`**: Verifies end-to-end orchestration, packaging/label conflict guardrails (blocking `"Контрэтикетка Керосин 200 л"` from mapping to `"Керосин КО-200л."` even under LLM `MATCH` hallucinations), and `AUTO_VERIFIED` approval for valid article suffix variants (`DC108-72` -> `DC108-35`).
 
----
-
-## 📋 Execution Receipt (`exchange/result.yaml`)
+### 📋 Execution Receipt (`exchange/result.yaml`)
 
 Upon completion, the application writes a status receipt for external job schedulers (Airflow / Control-M):
 
@@ -147,17 +172,4 @@ status: "SUCCESS"
 timestamp: "2026-12-17T13:55:00"
 records_upserted: 142
 duration_ms: 18450
-```
-
----
-
-## 🔍 Stop-Words Discovery (`logs/stop-words-candidates.log`)
-
-During index construction across ~652,000 catalog items, `NomenclatureIndex` exports the top-N highest-frequency tokens with their Document Frequency (`df`) and Inverse Document Frequency (`idf`) in ready-to-copy YAML format:
-
-```yaml
-# Top-30 most frequent catalog tokens (copy-paste candidates to config/stop-words.yml):
-  - "гост"               # df:   84210 (12.92%) | idf: 2.1680
-  - "ту"                 # df:   28900 ( 4.43%) | idf: 3.1592
-```
 
