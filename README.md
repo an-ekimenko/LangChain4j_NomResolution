@@ -1,8 +1,8 @@
 # LangChain4j_NomResolution
 
-**Hybrid RAG & deterministic-guarded Java 17 / LangChain4j AI service for MDM nomenclature resolution (1C ERP -> MS SQL), combining an in-memory sparse IDF index with Docker Qdrant vector search, Russian stemming, Ollama JSON outputs, and a 5-state dictionary.**
+**Hybrid RAG service for Master Data Management (MDM) nomenclature resolution built on Java 17, LangChain4j, Docker Qdrant, local Ollama, and Google Guice 7.**
 
-The service maps unstandardized 1C ERP product and fuel names into canonical MDM catalogs (`MDMNomenclature` and `NomenclatureOil`) using an in-memory inverted IDF search index, deterministic domain guardrails, and an **LLM-as-a-Judge** verification pipeline (`qwen2.5:7b`), persisting results into a 5-state governance dictionary (`MDM_Nomenclature_Dictionary`).
+Maps raw 1C ERP product and fuel names into canonical MDM catalogs (`MDMNomenclature` and `NomenclatureOil`) by fusing an in-memory sparse IDF index with dense vector search in **Docker Qdrant**, deterministic domain guardrails, and an **LLM-as-a-Judge** pipeline (`qwen2.5:7b`).
 
 ---
 
@@ -19,27 +19,25 @@ Instead of mutating source views, the service maintains a centralized mapping di
 3. **LLM-as-a-Judge Verification (`NomenclatureVerifierAgent`)**: Routes borderline candidates to local Ollama (`qwen2.5:7b`) in compact JSON mode to confirm semantic and technical equivalence (`AUTO_VERIFIED`, `NEEDS_REVIEW`, or `REJECTED`).
 4. **Deferred Re-Evaluation**: Records marked `REJECTED` are automatically re-evaluated on subsequent runs so newly created MDM reference items are picked up once available, whereas `MANUALLY_REJECTED` records remain permanently ignored.
 
+### Hybrid RAG Pipeline Overview
+
+1. **Sparse Lexical Retrieval (`NomenclatureIndex`)**: Matches exact article codes, dimensions, and Russian word stems across ~652k catalog records via an in-memory inverted IDF index.
+2. **Dense Semantic Search (`Docker Qdrant`)**: Retrieves semantically similar catalog items using dense embeddings when accounting entries rely on synonyms or non-standard phrasing with low lexical overlap.
+3. **Candidate Fusion & Guardrails**: Merges sparse and dense shortlists, applies packaging/label collision blocks, and routes top candidates to the local Ollama judge (`qwen2.5:7b`).
+
 ```text
-[1C ERP Staging Views]
-  ├─ NomenclatureWithoutMDMData_CHNG (32h delta)
-  └─ NomenclatureWithoutMDMData      (full backlog since 2024, CLI: fsv)
-         │
-         ▼ (1) Filter out AUTO_VERIFIED / APPROVED / NEEDS_REVIEW / MANUALLY_REJECTED
-               + Re-include automated REJECTED records
-         │
-         ▼ (2) In-Memory Inverted IDF Index (~652k Goods + Oil)
-         ├─ Exact match (score = 1.0) ────────────────────► [AUTO_VERIFIED]
-         ├─ Below min threshold (< 0.70) ─────────────────► [REJECTED]
-         └─ Candidate shortlist (Top-K)
-                │
-                ▼ (3) Guardrails + Ollama LLM Judge (qwen2.5:7b, JSON)
-         ┌──────────────────────┼──────────────────────┐
-         ▼                      ▼                      ▼
-  [AUTO_VERIFIED]        [NEEDS_REVIEW]           [REJECTED]
-         │                      │                      │
-         └──────────────────────┼──────────────────────┘
-                                ▼
-             [dwbeloil.dbo.MDM_Nomenclature_Dictionary]
+[1C ERP Views] ──► Filter Active/Approved/Manual ──► [Hybrid Retrieval]
+                                                      ├─ Sparse: In-Memory IDF Index
+                                                      └─ Dense : Docker Qdrant Vectors
+                                                               │
+                                                               ▼
+                                          [Guardrails + Ollama LLM Judge (JSON)]
+                                            ├─ AUTO_VERIFIED
+                                            ├─ NEEDS_REVIEW
+                                            └─ REJECTED (auto-retried later)
+                                                               │
+                                                               ▼
+                                              [MDM_Nomenclature_Dictionary]
 ```
 
 ### Core Storage Entities
