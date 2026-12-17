@@ -160,8 +160,9 @@ java -jar LangChain4j_NomResolution.jar fsv
 
 The test suite (JUnit 5 + Mockito) covers index ranking, stemming, and domain guardrails:
 
-* **`NomenclatureIndexTest`**: Verifies hybrid IDF + Jaro-Winkler + numeric ranking on complex industrial parts (e.g., `"ТО-28А.02.00.940 Диск Д-260 (резинка+цельная ступица)..."` -> `IdMDM=631679`) and penalization of mismatched drawing/engine codes.
-* **`NomenclatureResolutionServiceTest`**: Verifies end-to-end orchestration, packaging/label conflict guardrails (blocking `"Контрэтикетка Керосин 200 л"` from mapping to `"Керосин КО-200л."` even under LLM `MATCH` hallucinations), and `AUTO_VERIFIED` approval for valid article suffix variants (`DC108-72` -> `DC108-35`).
+* **`NomenclatureIndexTest`**: Verifies hybrid IDF + Jaro-Winkler + numeric ranking on complex industrial parts (e.g., `"ТО-28А.02.00.940 Диск Д-260 (резинка+цельная ступица)..."` -> `IdMDM=631679`) while penalizing mismatched drawing or engine codes.
+* **`NomenclatureResolutionServiceTest`**: Validates full pipeline orchestration, packaging/label conflict guardrails (blocking `"Контрэтикетка Керосин 200 л"` from matching `"Керосин КО-200л."` even under LLM `MATCH` hallucinations), `AUTO_VERIFIED` approval for valid article suffix variants (`DC108-72` -> `DC108-35`), and semantic candidate retrieval through Qdrant (`shouldRetrieveAndResolveCandidateViaQdrantSemanticSearch`, e.g., `"Омывайка зимняя -20C 4л"` -> `"Жидкость стеклоомывающая низкозамерзающая -20 4 л"`) when lexical overlap is absent.
+
 
 ### 📋 Execution Receipt (`exchange/result.yaml`)
 
