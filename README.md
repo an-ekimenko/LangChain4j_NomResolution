@@ -41,9 +41,11 @@ Instead of mutating source views, the service maintains a centralized mapping di
 ```
 
 ### Core Storage Entities
-* **`[KISjoinMDM].[dbo].[MDMNomenclature]`**: Canonical general goods catalog (~651,838 records, mapped to `IdMDM`).
-* **`[KISjoinMDM].[MDM].[NomenclatureOil]`**: Canonical fuel/petroleum catalog (`Actual = 1 AND Deleted = 0`, mapped to `IdMDMNomenclatureOil`).
-* **`[dwbeloil].[dbo].[MDM_Nomenclature_Dictionary]`**: Target resolution dictionary storing `RawName` (PK), `Status`, `IdMDM`, `IdMDMNomenclatureOil` (mutually exclusive; unused side set to `0`), and `CandidateName`.
+
+* **`[<1c_catalog>].[shema].[MDMNomenclature]`**: Canonical general goods catalog, mapped to `IdMDM`.
+* **`[<1c_catalog>].[shema].[NomenclatureOil]`**: Canonical fuel/petroleum catalog, mapped to `IdMDMNomenclatureOil`.
+* **Vector Store (`Docker Qdrant`)**: Cosine vector collection (`mdm_nomenclature`) storing dense `bge-m3` embeddings for semantic candidate lookup.
+* **`[<etl_catalog>].[shema].[MDM_Nomenclature_Dictionary]`**: Target resolution dictionary storing `RawName` (PK), `Status`, `IdMDM`, `IdMDMNomenclatureOil` (mutually exclusive; unused side set to `0`), and `CandidateName`.
 
 * ## 🛡 Key Engineering Features
 
@@ -71,31 +73,24 @@ Instead of mutating source views, the service maintains a centralized mapping di
 
 ```text
 LangChain4j_NomResolution/
-├── config/                 # External YAML configs, Hibernate XML, and stop-word dictionary
-├── exchange/               # YAML execution status receipts (result.yaml)
-├── logs/                   # Runtime logs (commons.log, p6spy.log, stop-words-candidates.log)
-├── src/
-│   ├── main/
-│   │   ├── java/by/beloil/ai/mdm/
-│   │   │   ├── config/     # AppConfig, AppPathResolver, StopWordsProvider, AIProxyModule
-│   │   │   ├── hibernate/  # HibernateBatchExecutor (batching & exponential backoff)
-│   │   │   ├── llm/        # NomenclatureVerifierAgent & structured JSON DTOs
-│   │   │   ├── model/      # NomenclatureDictEntity, DictionaryStatus, read-only records
-│   │   │   ├── repository/ # NomenclatureRepository (catalog loading, delta + REJECTED union)
-│   │   │   ├── retrieval/  # NomenclatureIndex, TextNormalizer, CandidateMatch, CatalogType
-│   │   │   ├── service/    # NomenclatureResolutionService (pipeline & guardrails)
-│   │   │   └── MainLauncher.java
-│   │   └── resources/      # Log4j2.xml and spy.properties
-│   └── test/
-│       └── java/by/beloil/ai/mdm/
-│           ├── retrieval/  # NomenclatureIndexTest
-│           └── service/    # NomenclatureResolutionServiceTest
-└── pom.xml                 # Maven build descriptor (copies runtime JARs to ../dependencies/)
+|-- config/      # External YAML configs, Hibernate XML, and stop-word dictionary
+|-- exchange/    # YAML execution status receipts (result.yaml)
+|-- logs/        # Runtime logs (commons.log, p6spy.log, stop-words-candidates.log)
+\-- src/main/java/by/beloil/ai/mdm/
+    |-- config/      # AppConfig (incl. QdrantConfig), AppPathResolver, StopWordsProvider, AIProxyModule
+    |-- retrieval/   # NomenclatureIndex, QdrantSemanticRetriever, TextNormalizer, CandidateMatch, CatalogType
+|-- llm/         # NomenclatureVerifierAgent, VerificationRequest, VerificationBatchResponse
+    |-- model/       # NomenclatureDictEntity, DictionaryStatus, CanonicalGoodsItem, CanonicalOilItem, RawNomenclatureItem
+    |-- repository/  # NomenclatureRepository (catalog loading, delta + REJECTED union)
+    |-- hibernate/   # HibernateBatchExecutor (batching, cache flush/clear & exponential backoff)
+    |-- service/     # NomenclatureResolutionService (hybrid retrieval fusion & guardrails)
+    \-- MainLauncher_Nom.java
 ```
 ## 🛠 Tech Stack
 
 * **Core & DI:** Java 17+, Google Guice 7 (`7.0.0`), Lombok
-* **AI & Inference:** LangChain4j (`1.0.0-beta2`), Ollama (`qwen2.5:7b`, JSON mode, LLM-as-a-Judge)
+* **AI, Embeddings & Vector DB:** LangChain4j (1.0.0-beta2), Ollama (qwen2.5:7b LLM-as-a-Judge in JSON mode; bge-m3 embeddings), Docker Qdrant (langchain4j-qdrant, gRPC)
+* **Hybrid Search & NLP Metrics:** In-Memory Inverted IDF Index, Custom Russian Stemmer, Apache Commons Text (JaroWinklerSimilarity)
 * **Search & NLP Metrics:** In-Memory Inverted IDF Index, Custom Russian Stemmer, Apache Commons Text (`JaroWinklerSimilarity`)
 * **Persistence & Pooling:** Hibernate ORM 6 (`6.4.4.Final`), HikariCP, MS SQL Server JDBC, P6Spy
 * **Serialization & Logging:** Jackson YAML, Log4j2 / SLF4J
@@ -107,7 +102,11 @@ LangChain4j_NomResolution/
 * **Java:** JDK 17+
 * **Build Tool:** Apache Maven 3.8+
 * **Database:** MS SQL Server
-* **LLM Runtime:** Ollama with `qwen2.5:7b` pulled locally (`ollama pull qwen2.5:7b`)
+* **Vector Database:** Docker with Qdrant (`qdrant/qdrant`)
+* **LLM Runtime:** Ollama with judge and embedding models pulled locally:
+  ```bash
+  ollama pull qwen2.5:7b
+  ollama pull bge-m3 # or your configured embedding model
 
 ### 2. Configuration
 Copy the template files inside `config/` and remove the `.dist` suffix:
@@ -122,6 +121,9 @@ mvn test
 
 # Package JAR into project root and copy dependencies to ../dependencies/
 mvn clean package
+
+# Start Qdrant vector storage
+docker run -d -p 6333:6333 -p 6334:6334 qdrant/qdrant
 
 # Run incremental mode (32-hour delta + automated REJECTED re-evaluation)
 java -jar LangChain4j_NomResolution.jar
