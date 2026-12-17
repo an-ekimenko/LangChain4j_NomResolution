@@ -1,6 +1,6 @@
 # LangChain4j_NomResolution
 
-**Hybrid RAG service for Master Data Management (MDM) nomenclature resolution built on Java 17, LangChain4j, Docker Qdrant, local Ollama, and Google Guice 7.**
+**Hybrid RAG service for Master Data Management (MDM) nomenclature resolution built on Java, LangChain4j, Docker Qdrant, local Ollama, and Google Guice 7.**
 
 Maps raw 1C ERP product and fuel names into canonical MDM catalogs (`MDMNomenclature` and `NomenclatureOil`) by fusing an in-memory sparse IDF index with dense vector search in **Docker Qdrant**, deterministic domain guardrails, and an **LLM-as-a-Judge** pipeline (`qwen2.5:7b`).
 
