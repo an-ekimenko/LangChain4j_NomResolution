@@ -128,7 +128,7 @@ LangChain4j_NomResolution/
 ```bash
 ollama pull qwen2.5:7b
 ollama pull bge-m3 # or your configured embedding model
-
+```
 #### 2. Configuration
 
 Copy the template files inside `config/` and remove the `.dist` suffix:
@@ -154,6 +154,7 @@ java -jar LangChain4j_NomResolution.jar
 
 # Run full historical backfill mode (since 2024)
 java -jar LangChain4j_NomResolution.jar fsv
+```
 
 ### 🧪 Testing
 
