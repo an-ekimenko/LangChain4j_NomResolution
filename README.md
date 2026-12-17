@@ -1,0 +1,134 @@
+# LangChain4j_NomResolution
+
+**Automated Master Data Management (MDM) nomenclature resolution service built on Java, LangChain4j, local Ollama inference, and Google Guice.**
+
+The service maps unstandardized 1C ERP product and fuel names into canonical MDM catalogs (`MDMNomenclature` and `NomenclatureOil`) using an in-memory inverted IDF search index, deterministic domain guardrails, and an **LLM-as-a-Judge** verification pipeline (`qwen2.5:7b`), persisting results into a 5-state governance dictionary (`MDM_Nomenclature_Dictionary`).
+
+---
+
+## 🎯 Business Context & Data Flow Architecture
+
+### The Problem
+Accounting records from 1C ERP arrive with inconsistent word order, abbreviations, typos, and missing classifier codes (`CGI` is `NULL` in nearly 50% of records). Furthermore, new unnormalized names often appear in staging views several days *before* the corresponding canonical card is registered in MDM.
+
+### The Solution: Non-Destructive Two-Stage Entity Resolution
+Instead of mutating source views, the service maintains a centralized mapping dictionary (`MDM_Nomenclature_Dictionary`):
+
+1. **Candidate Retrieval (`NomenclatureIndex`)**: Indexes ~652,000 canonical goods (`dbo.MDMNomenclature`) and active fuel items (`MDM.NomenclatureOil`) in memory using an inverted IDF index with lightweight Russian stemming and hybrid lexical/numeric reranking.
+2. **Deterministic Fast-Paths & Guardrails (`NomenclatureResolutionService`)**: Immediately approves exact normalized matches (`score == 1.0`), discards weak noise below threshold (`REJECTED`), and blocks packaging/label collisions (e.g., preventing `"Контрэтикетка Керосин 200 л"` from matching `"Керосин КО-200л."`).
+3. **LLM-as-a-Judge Verification (`NomenclatureVerifierAgent`)**: Routes borderline candidates to local Ollama (`qwen2.5:7b`) in compact JSON mode to confirm semantic and technical equivalence (`AUTO_VERIFIED`, `NEEDS_REVIEW`, or `REJECTED`).
+4. **Deferred Re-Evaluation**: Records marked `REJECTED` are automatically re-evaluated on subsequent runs so newly created MDM reference items are picked up once available, whereas `MANUALLY_REJECTED` records remain permanently ignored.
+
+```text
+[1C ERP Staging Views]
+  ├─ NomenclatureWithoutMDMData_CHNG (32h delta)
+  └─ NomenclatureWithoutMDMData      (full backlog since 2024, CLI: fsv)
+         │
+         ▼ (1) Filter out AUTO_VERIFIED / APPROVED / NEEDS_REVIEW / MANUALLY_REJECTED
+               + Re-include automated REJECTED records
+         │
+         ▼ (2) In-Memory Inverted IDF Index (~652k Goods + Oil)
+         ├─ Exact match (score = 1.0) ────────────────────► [AUTO_VERIFIED]
+         ├─ Below min threshold (< 0.70) ─────────────────► [REJECTED]
+         └─ Candidate shortlist (Top-K)
+                │
+                ▼ (3) Guardrails + Ollama LLM Judge (qwen2.5:7b, JSON)
+         ┌──────────────────────┼──────────────────────┐
+         ▼                      ▼                      ▼
+  [AUTO_VERIFIED]        [NEEDS_REVIEW]           [REJECTED]
+         │                      │                      │
+         └──────────────────────┼──────────────────────┘
+                                ▼
+             [dwbeloil.dbo.MDM_Nomenclature_Dictionary]
+```
+
+### Core Storage Entities
+* **`[KISjoinMDM].[dbo].[MDMNomenclature]`**: Canonical general goods catalog (~651,838 records, mapped to `IdMDM`).
+* **`[KISjoinMDM].[MDM].[NomenclatureOil]`**: Canonical fuel/petroleum catalog (`Actual = 1 AND Deleted = 0`, mapped to `IdMDMNomenclatureOil`).
+* **`[dwbeloil].[dbo].[MDM_Nomenclature_Dictionary]`**: Target resolution dictionary storing `RawName` (PK), `Status`, `IdMDM`, `IdMDMNomenclatureOil` (mutually exclusive; unused side set to `0`), and `CandidateName`.
+
+* ## 🛡 Key Engineering Features
+
+* **5-State Governance Lifecycle (`DictionaryStatus`)**:
+  * `AUTO_VERIFIED` — passed fast-path exact match or confirmed by the LLM judge above `auto_verify_min_score`.
+  * `NEEDS_REVIEW` — quarantined due to ambiguity or LLM failure fallback; awaits MDM engineer review.
+  * `APPROVED` — manually confirmed by an MDM engineer.
+  * `REJECTED` — automated temporary rejection when no canonical match exists yet; **automatically re-evaluated on subsequent runs** to catch newly created MDM catalog items.
+  * `MANUALLY_REJECTED` — permanent manual rejection by an MDM engineer; never re-evaluated automatically.
+* **Lock-Free In-Memory Search Engine (`NomenclatureIndex` & `IndexSnapshot`)**:
+  * Indexes ~652,000 goods and fuel items into an immutable `IndexSnapshot` swapped atomically via `volatile`.
+  * Uses a two-stage pipeline: Stage 1 accumulates Inverse Document Frequency (`IDF`) weights across compact primitive `int[]` posting lists (with a soft `CGI` boost when classifier codes match), followed by Stage 2 hybrid reranking (**45%** weighted IDF Dice token overlap + **30%** Jaro-Winkler similarity + **25%** numeric/grade consistency).
+* **Domain-Aware Text Normalization & Stemming (`TextNormalizer`)**:
+  * Normalizes case, `ё -> е`, and dimension separators (`12х50` / `12*50` -> `12x50`), preserves decimal dots strictly between digits (`1.5`), splits letter-digit boundaries (`М12х50` -> `м 12 x 50`, `АИ92` -> `аи 92`), and applies lightweight Russian inflectional stemming for Cyrillic words `>= 5` chars (e.g., `"ступица"` / `"ступицы"` -> `"ступиц"`).
+* **Self-Discovering Stop-Word Dictionary (`StopWordsProvider`)**:
+  * Externalizes accounting noise tokens into `config/stop-words.yml` and logs the top-N most frequent catalog tokens (`df` and `idf` stats) in ready-to-copy YAML list format to `logs/stop-words-candidates.log`.
+* **Deterministic Packaging & Label Guardrails**:
+  * Blocks false matches between packaging/labels (`этикетк`, `контрэтикетк`, `наклейк`, `стикер`, `крышк`, `упаковк`, etc.) and the underlying product (e.g., `"Контрэтикетка Керосин 200 л"` is blocked from matching `"Керосин КО-200л."`), even if the LLM hallucinates a `MATCH`.
+* **Resilient LLM Inference & Checkpoint Persistence**:
+  * Sanitizes quotes and backslashes in raw 1C names before prompt construction, enforces compact JSON responses (`repeatPenalty`, `numPredict`), routes unparseable LLM batches to `NEEDS_REVIEW` fallback instead of dropping candidates, and persists database checkpoints (`db_checkpoint_size`) via `HibernateBatchExecutor` with monotonic-clock exponential backoff and jitter.
+
+---
+
+## 📂 Project Structure & Component Responsibilities
+
+```text
+LangChain4j_NomResolution/
+├── config/                 # External YAML configs, Hibernate XML, and stop-word dictionary
+├── exchange/               # YAML execution status receipts (result.yaml)
+├── logs/                   # Runtime logs (commons.log, p6spy.log, stop-words-candidates.log)
+├── src/
+│   ├── main/
+│   │   ├── java/by/beloil/ai/mdm/
+│   │   │   ├── config/     # AppConfig, AppPathResolver, StopWordsProvider, AIProxyModule
+│   │   │   ├── hibernate/  # HibernateBatchExecutor (batching & exponential backoff)
+│   │   │   ├── llm/        # NomenclatureVerifierAgent & structured JSON DTOs
+│   │   │   ├── model/      # NomenclatureDictEntity, DictionaryStatus, read-only records
+│   │   │   ├── repository/ # NomenclatureRepository (catalog loading, delta + REJECTED union)
+│   │   │   ├── retrieval/  # NomenclatureIndex, TextNormalizer, CandidateMatch, CatalogType
+│   │   │   ├── service/    # NomenclatureResolutionService (pipeline & guardrails)
+│   │   │   └── MainLauncher.java
+│   │   └── resources/      # Log4j2.xml and spy.properties
+│   └── test/
+│       └── java/by/beloil/ai/mdm/
+│           ├── retrieval/  # NomenclatureIndexTest
+│           └── service/    # NomenclatureResolutionServiceTest
+└── pom.xml                 # Maven build descriptor (copies runtime JARs to ../dependencies/)
+```
+## 🛠 Tech Stack
+
+* **Core & DI:** Java 17+, Google Guice 7 (`7.0.0`), Lombok
+* **AI & Inference:** LangChain4j (`1.0.0-beta2`), Ollama (`qwen2.5:7b`, JSON mode, LLM-as-a-Judge)
+* **Search & NLP Metrics:** In-Memory Inverted IDF Index, Custom Russian Stemmer, Apache Commons Text (`JaroWinklerSimilarity`)
+* **Persistence & Pooling:** Hibernate ORM 6 (`6.4.4.Final`), HikariCP, MS SQL Server JDBC, P6Spy
+* **Serialization & Logging:** Jackson YAML, Log4j2 / SLF4J
+* **Testing:** JUnit 5 (Jupiter), Mockito
+
+## 🚀 Setup & Execution
+
+### 1. Prerequisites
+* **Java:** JDK 17+
+* **Build Tool:** Apache Maven 3.8+
+* **Database:** MS SQL Server
+* **LLM Runtime:** Ollama with `qwen2.5:7b` pulled locally (`ollama pull qwen2.5:7b`)
+
+### 2. Configuration
+Copy the template files inside `config/` and remove the `.dist` suffix:
+* `config/Hibernate.cfg.xml` — database host, credentials, and HikariCP settings.
+* `config/properties.yaml` — source view names, similarity thresholds, batch sizes, and Ollama URL.
+* `config/stop-words.yml` — domain stop-word list for token filtering.
+
+### 3. Build & Run
+```bash
+# Run unit tests
+mvn test
+
+# Package JAR into project root and copy dependencies to ../dependencies/
+mvn clean package
+
+# Run incremental mode (32-hour delta + automated REJECTED re-evaluation)
+java -jar LangChain4j_NomResolution.jar
+
+# Run full historical backlog mode (since 2024)
+java -jar LangChain4j_NomResolution.jar fsv
+```
+
