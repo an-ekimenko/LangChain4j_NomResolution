@@ -6,8 +6,14 @@ import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.google.inject.AbstractModule;
 import com.google.inject.Provides;
 import com.google.inject.Singleton;
+
+import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.model.chat.ChatLanguageModel;
+import dev.langchain4j.model.embedding.EmbeddingModel;
 import dev.langchain4j.model.ollama.OllamaChatModel;
+import dev.langchain4j.model.ollama.OllamaEmbeddingModel;
+import dev.langchain4j.store.embedding.EmbeddingStore;
+import dev.langchain4j.store.embedding.qdrant.QdrantEmbeddingStore;
 import lombok.extern.slf4j.Slf4j;
 import org.hibernate.SessionFactory;
 import org.hibernate.cfg.Configuration;
@@ -20,7 +26,14 @@ import java.time.Duration;
 
 /**
  * Google Guice dependency injection module wiring application configuration,
- * Hibernate {@link SessionFactory}, and the local Ollama {@link ChatLanguageModel}.
+ * Hibernate persistence, and LangChain4j inference components.
+ *
+ * <pre>
+ * Singleton bindings provided:
+ *   - {@link AppConfig}         - fail-fast YAML configuration loaded from {@code config/properties.yaml}
+ *   - {@link SessionFactory}    - Hibernate ORM session factory backed by {@code config/Hibernate.cfg.xml}
+ *   - {@link ChatLanguageModel} - local/remote Ollama chat model enforcing deterministic JSON output
+ * </pre>
  */
 @Slf4j
 public class AIProxyModule extends AbstractModule {
@@ -35,6 +48,9 @@ public class AIProxyModule extends AbstractModule {
 
     /**
      * Loads and deserializes {@code config/properties.yaml} into {@link AppConfig}.
+     *
+     * @return parsed {@link AppConfig} singleton instance
+     * @throws IllegalStateException if the configuration file is missing or cannot be parsed
      */
     @Provides
     @Singleton
@@ -57,6 +73,9 @@ public class AIProxyModule extends AbstractModule {
     /**
      * Builds the singleton Hibernate {@link SessionFactory} from {@code config/Hibernate.cfg.xml}
      * and registers {@link NomenclatureDictEntity}.
+     *
+     * @return configured Hibernate {@link SessionFactory} instance
+     * @throws IllegalStateException if {@code config/Hibernate.cfg.xml} is missing
      */
     @Provides
     @Singleton
@@ -77,6 +96,9 @@ public class AIProxyModule extends AbstractModule {
     /**
      * Configures the LangChain4j {@link ChatLanguageModel} backed by a local or remote Ollama server,
      * enforcing deterministic JSON output.
+     *
+     * @param appConfig root application configuration containing LLM endpoint and inference parameters
+     * @return configured {@link OllamaChatModel} instance
      */
     @Provides
     @Singleton
@@ -95,5 +117,48 @@ public class AIProxyModule extends AbstractModule {
                 .format("json")
                 .build();
     }
+    
+    /**
+     * Configures the Ollama {@link EmbeddingModel} used to vectorize canonical and raw nomenclature strings.
+     *
+     * @param appConfig root application configuration
+     * @return configured {@link OllamaEmbeddingModel} instance
+     */
+    @Provides
+    @Singleton
+    public EmbeddingModel provideEmbeddingModel(AppConfig appConfig) {
+        var cfg = appConfig.getNomenclature();
+        String baseUrl = cfg.getLlm().getBaseUrl();
+        String modelName = cfg.getQdrant().getEmbeddingModel();
+
+        log.info("Initializing OllamaEmbeddingModel (url={}, model={})", baseUrl, modelName);
+        return OllamaEmbeddingModel.builder()
+                .baseUrl(baseUrl)
+                .modelName(modelName)
+                .timeout(Duration.ofSeconds(cfg.getLlm().getTimeoutSeconds()))
+                .build();
+    }
+
+    /**
+     * Configures the LangChain4j {@link EmbeddingStore} backed by Docker Qdrant over gRPC.
+     *
+     * @param appConfig root application configuration containing Qdrant host, gRPC port, and collection name
+     * @return configured {@link QdrantEmbeddingStore} instance
+     */
+    @Provides
+    @Singleton
+    public EmbeddingStore<TextSegment> provideEmbeddingStore(AppConfig appConfig) {
+        var qdrant = appConfig.getNomenclature().getQdrant();
+        log.info("Initializing QdrantEmbeddingStore (host={}, grpcPort={}, collection={})",
+                qdrant.getHost(), qdrant.getPort(), qdrant.getCollectionName());
+
+        return QdrantEmbeddingStore.builder()
+                .host(qdrant.getHost())
+                .port(qdrant.getPort())
+                .collectionName(qdrant.getCollectionName())
+                .build();
+    }
+
 }
+
 

@@ -18,6 +18,16 @@ import java.util.Set;
 /**
  * High-performance in-memory inverted IDF index with hybrid lexical/numeric reranking
  * for fast candidate retrieval across ~650k canonical goods and fuel items.
+ *
+ * <pre>
+ * Two-stage retrieval pipeline:
+ *   - Stage 1 (Candidate Pool): Accumulates Inverse Document Frequency (IDF) weights across primitive
+ *     {@code int[]} posting lists to select top-{@value #STAGE1_POOL_SIZE} candidates (skipping ultra-frequent tokens
+ *     with {@code IDF < 0.5}).
+ *   - Stage 2 (Hybrid Reranking): Scores Stage 1 candidates using weighted combination:
+ *       45% IDF-weighted Dice token overlap + 30% Jaro-Winkler similarity + 25% numeric/grade Jaccard consistency
+ *       (+0.08 soft additive boost on exact non-empty CGI match).
+ * </pre>
  */
 @Slf4j
 @Singleton
@@ -40,7 +50,7 @@ public class NomenclatureIndex {
 
     /** Weight assigned to numeric and unit consistency (Jaccard index) to guard pack sizes/grades (25%). */
     private static final double WEIGHT_NUMERIC = 0.25;
-    
+
     /** Number of highest-frequency catalog tokens logged during index build as stop-word candidates. */
     private static final int TOP_FREQUENT_TOKENS_TO_LOG = 30;
 
@@ -48,41 +58,46 @@ public class NomenclatureIndex {
 
     private final TextNormalizer textNormalizer;
 
+    /**
+     * Guice constructor injecting the domain-aware {@link TextNormalizer}.
+     *
+     * @param textNormalizer normalizer and tokenizer component
+     */
     @com.google.inject.Inject
     public NomenclatureIndex(TextNormalizer textNormalizer) {
         this.textNormalizer = textNormalizer;
     }
 
-    /** Convenience constructor for unit tests using default empty stop-words. */
+    /**
+     * Convenience constructor for unit tests using default empty stop-words.
+     */
     public NomenclatureIndex() {
         this(new TextNormalizer());
     }
 
-    
-    /* Current searchable catalog image (entries, inverted index, and exact lookup),
-       bundled and swapped atomically to ensure lock-free thread safety during rebuilds.
+    /**
+     * Current searchable catalog image (entries, inverted index, and exact lookup),
+     * bundled and swapped atomically to ensure lock-free thread safety during rebuilds.
      */
     private volatile IndexSnapshot snapshot = IndexSnapshot.empty();
-
-   
 
     /**
      * Compact in-memory representation of a reference catalog entry within the search index.
      *
-     * <p>Example:
      * <pre>
-     * catalogType    : GOODS
-     * id             : 10425
-     * originalName   : "Арахис 100 г жареный неочищ.т/м Царский"
-     * cgi            : "Орехи и сухофрукты"
-     * normalizedName : "арахис 100 г жареный неочищ т м царский"
-     * tokens         : ["арахис", "100", "г", "жареный", "неочищ", "м", "царский"]
-     * numericTokens  : ["100"]
-     * totalIdf       : 19.7
+     * Example:
+     *   catalogType    : GOODS
+     *   id             : 10425
+     *   originalName   : "Арахис 100 г жареный неочищ.т/м Царский"
+     *   cgi            : "Орехи и сухофрукты"
+     *   normalizedName : "арахис 100 г жареный неочищ т м царский"
+     *   tokens         : ["арахис", "100", "г", "жареный", "неочищ", "м", "царский"]
+     *   numericTokens  : ["100"]
+     *   totalIdf       : 19.7
      * </pre>
      *
      * @param catalogType    source catalog category (e.g., GOODS or OIL)
-     * @param id canonical reference identifier from the dictionary (Id from MDMNomenclature or NomenclatureOil)
+     * @param id             canonical reference identifier from the dictionary (Id from MDMNomenclature or NomenclatureOil)
      * @param originalName   raw, unmodified entry name for display and reporting
      * @param cgi            category / group name (CGI) associated with the entry
      * @param normalizedName cleaned and case-normalized name used for matching
@@ -107,14 +122,13 @@ public class NomenclatureIndex {
         }
     }
 
-    
+
     /**
      * Holds search data for a single unique word (token) in the catalog.
      *
-     * <p>Example: if "болт" appears in catalog entries 14, 205, and 9812,
-     * {@code invertedIndex} stores one entry for it:
      * <pre>
-     * "болт" -> PostingList(idf = 3.08, docIds =)
+     * Example (if "болт" appears in catalog entries 14, 205, and 9812):
+     *   "болт" -> PostingList(idf = 3.08, docIds = [14, 205, 9812])
      * </pre>
      *
      * @param idf    rarity weight of the word across the catalog (higher = rarer and more specific)
@@ -122,20 +136,18 @@ public class NomenclatureIndex {
      */
     private record PostingList(double idf, int[] docIds) {}
 
-
     /**
      * Builds (or rebuilds) the in-memory search index from canonical goods and fuel lists.
+     * Thread-safe: synchronized to allow atomic hot-reloads while concurrent searches read volatile/immutable fields.
      *
-     * <p>The build pipeline runs in three stages:
      * <pre>
-     * 1. Tokenization & Registration : normalizes each item, assigns a sequential docId, populates
+     * Build pipeline:
+     *   1. Tokenization & Registration : normalizes each item, assigns a sequential docId, populates
      *                                  the exact-match lookup table, and accumulates temp posting lists.
-     * 2. Index Compaction & IDF      : converts boxed List<Integer> postings into primitive int[] arrays
+     *   2. Index Compaction & IDF      : converts boxed List<Integer> postings into primitive int[] arrays
      *                                  and computes smoothed IDF weights: ln(1 + totalDocs / df).
-     * 3. Entry Weight Finalization   : populates each entry's totalIdf sum for fast Dice scoring at query time.
+     *   3. Entry Weight Finalization   : populates each entry's totalIdf sum for fast Dice scoring at query time.
      * </pre>
-     *
-     * <p>Thread-safe: synchronized to allow safe atomic hot-reloads while concurrent searches read volatile/immutable fields.
      *
      * @param goods canonical goods items from MDM (nullable, treated as empty)
      * @param oils  canonical fuel/oil items from MDM (nullable, treated as empty)
@@ -224,15 +236,21 @@ public class NomenclatureIndex {
 
         logTopFrequentTokens(compactIndex, totalSize, TOP_FREQUENT_TOKENS_TO_LOG);
     }
-    
+
     private static int expectedCapacity(int expectedSize) {
         return (int) Math.ceil(expectedSize / 0.75);
     }
-
-
+    
     /**
      * Retrieves top-K canonical matches for a raw nomenclature item using a two-stage
      * inverted-IDF retrieval followed by hybrid token, Jaro-Winkler, and numeric reranking.
+     *
+     * <pre>
+     * Query execution flow:
+     *   0. Fast-path O(1): exact normalized string lookup returns immediately with score = 1.0
+     *   1. Stage 1 Pool:   accumulates IDF weights over posting lists (with 1.15x CGI boost) into a top-60 min-heap
+     *   2. Stage 2 Rerank: computes hybrid score (45% IDF Dice + 30% Jaro-Winkler + 25% numeric Jaccard + CGI boost)
+     * </pre>
      *
      * @param rawName raw unnormalized nomenclature name
      * @param rawCgi  optional KTVD/CGI code from the source view (may be {@code null})
@@ -362,7 +380,9 @@ public class NomenclatureIndex {
         reranked.sort(Comparator.comparingDouble(CandidateMatch::score).reversed());
         return reranked.size() > topK ? reranked.subList(0, topK) : reranked;
     }
-    
+
+    private static final double PARTIAL_NUMERIC_MATCH_PENALTY = 0.4;
+
     /**
      * Computes a hybrid similarity score in {@code [0.0, 1.0]} combining weighted IDF Dice token overlap (45%),
      * character-level Jaro-Winkler similarity (30%), numeric consistency (25%), and an optional CGI match boost.
@@ -383,11 +403,13 @@ public class NomenclatureIndex {
             double queryTotalIdf,
             IndexedEntry candidate
     ) {
+        IndexSnapshot current = this.snapshot;
+
         // 1. Weighted IDF Dice coefficient
         double sharedIdf = 0.0;
         for (String candToken : candidate.tokens()) {
             if (queryTokens.contains(candToken)) {
-                PostingList p = snapshot.invertedIndex().get(candToken);
+                PostingList p = current.invertedIndex().get(candToken);
                 sharedIdf += (p != null) ? p.idf() : 1.0;
             }
         }
@@ -407,17 +429,14 @@ public class NomenclatureIndex {
         return Math.min(1.0, baseScore + (WEIGHT_JW * jwScore) + cgiBoost);
     }
 
-    
-    private static final double PARTIAL_NUMERIC_MATCH_PENALTY = 0.4;
-
     /**
-     * Computes a numeric consistency score in [0.0, 1.0] between query and candidate numeric tokens.
+     * Computes a numeric consistency score in {@code [0.0, 1.0]} between query and candidate numeric tokens.
      *
-     * <p>Scoring rules:
      * <pre>
-     * - Both sets empty     -> 1.0 (neither specifies numbers/dimensions)
-     * - Only one set empty  -> 0.4 (penalizes missing weight, volume, or count on one side)
-     * - Both sets non-empty -> Jaccard index: |A ∩ B| / |A ∪ B|
+     * Scoring rules:
+     *   - Both sets empty     -> 1.0 (neither specifies numbers/dimensions)
+     *   - Only one set empty  -> 0.4 (penalizes missing weight, volume, or count on one side)
+     *   - Both sets non-empty -> Jaccard index: |A ∩ B| / |A ∪ B|
      * </pre>
      *
      * @param queryNumbers     numeric tokens from the search query (e.g., ["100", "100 г"])
@@ -455,13 +474,13 @@ public class NomenclatureIndex {
      * extracting lexical and numeric tokens, and setting {@code totalIdf} to {@code 0.0}
      * (populated later once global corpus IDF weights are computed).
      *
-     * <p>Example:
      * <pre>
-     * Input  : type = GOODS, id = 10425, name = "Арахис жареный неочищенный ТМ Царский 100 г", cgi = " Орехи и сухофрукты "
-     * Output : normalizedName = "арахис жареный неочищенный тм царский 100 г"
-     *          tokens         = ["арахис", "жареный", "неочищенный", "тм", "царский", "100", "г"]
-     *          numericTokens  = ["100"]
-     *          totalIdf       = 0.0
+     * Example:
+     *   Input  : type = GOODS, id = 10425, name = "Арахис жареный неочищенный ТМ Царский 100 г", cgi = " Орехи и сухофрукты "
+     *   Output : normalizedName = "арахис жареный неочищенный тм царский 100 г"
+     *            tokens         = ["арахис", "жареный", "неочищенный", "тм", "царский", "100", "г"]
+     *            numericTokens  = ["100"]
+     *            totalIdf       = 0.0
      * </pre>
      *
      * @param type source catalog category ({@link CatalogType#GOODS} or {@link CatalogType#OIL})
@@ -490,89 +509,94 @@ public class NomenclatureIndex {
         );
     }
 
-        
     /**
-	 * Registers a catalog entry into the exact-match lookup table and inverted index.
-	 *
-	 * <p>Example for docId = 42, normalizedName = "арахис жареный 100 г", tokens = ["арахис", "жареный", "100", "г"]:
-	 * <pre>{@code
-	 * exactLookup:  "арахис жареный 100 г" -> 42
-	 * tempPostings: "арахис"  -> [..., 42]
-	 *               "жареный" -> [..., 42]
-	 *               "100"     -> [..., 42]
-	 *               "г"       -> [..., 42]
-	 * }</pre>
-	 *
-	 * @param docId        internal index of the entry (must be passed in strictly ascending order)
-	 * @param entry        tokenized and normalized catalog entry
-	 * @param tempPostings mutable inverted index mapping tokens to lists of matching docIds
-	 * @param exactLookup  lookup table mapping full normalized names to the first matching docId
-	 */
-	private void indexEntry(
-	        int docId,
-	        IndexedEntry entry,
-	        Map<String, List<Integer>> tempPostings,
-	        Map<String, Integer> exactLookup
-	) {
-	    String normalizedName = entry.normalizedName();
-	    if (!normalizedName.isEmpty()) {
-	        exactLookup.putIfAbsent(normalizedName, docId);
-	    }
+     * Registers a catalog entry into the exact-match lookup table and inverted index.
+     *
+     * <pre>
+     * Example for docId = 42, normalizedName = "арахис жареный 100 г", tokens = ["арахис", "жареный", "100", "г"]:
+     *   exactLookup:  "арахис жареный 100 г" -> 42
+     *   tempPostings: "арахис"  -> [..., 42]
+     *                 "жареный" -> [..., 42]
+     *                 "100"     -> [..., 42]
+     *                 "г"       -> [..., 42]
+     * </pre>
+     *
+     * @param docId        internal index of the entry (must be passed in strictly ascending order)
+     * @param entry        tokenized and normalized catalog entry
+     * @param tempPostings mutable inverted index mapping tokens to lists of matching docIds
+     * @param exactLookup  lookup table mapping full normalized names to the first matching docId
+     */
+    private void indexEntry(
+            int docId,
+            IndexedEntry entry,
+            Map<String, List<Integer>> tempPostings,
+            Map<String, Integer> exactLookup
+    ) {
+        String normalizedName = entry.normalizedName();
+        if (!normalizedName.isEmpty()) {
+            exactLookup.putIfAbsent(normalizedName, docId);
+        }
 
-	    for (String token : entry.tokens()) {
-	        List<Integer> postings = tempPostings.get(token);
-	        if (postings == null) {
-	            // Initial capacity 2 saves memory for rare tokens (brand names, SKUs)
-	            postings = new ArrayList<>(2);
-	            tempPostings.put(token, postings);
-	            postings.add(docId);
-	        } else if (postings.get(postings.size() - 1) != docId) {
-	            // Deduplicate identical tokens within the same entry in O(1)
-	            postings.add(docId);
-	        }
-	    }
-	}
+        for (String token : entry.tokens()) {
+            List<Integer> postings = tempPostings.get(token);
+            if (postings == null) {
+                // Initial capacity 2 saves memory for rare tokens (brand names, SKUs)
+                postings = new ArrayList<>(2);
+                tempPostings.put(token, postings);
+                postings.add(docId);
+            } else if (postings.get(postings.size() - 1) != docId) {
+                // Deduplicate identical tokens within the same entry in O(1)
+                postings.add(docId);
+            }
+        }
+    }
 
-	/**
-	 * Normalizes a raw CGI classifier code by trimming whitespace
-	 * and converting blank or {@code null} inputs to {@code null}.
-	 *
-	 * <p>Examples:
-	 * <pre>
-	 * "  01.11.11  " -> "01.11.11"
-	 * "   "          -> null
-	 * null           -> null
-	 * </pre>
-	 *
-	 * @param cgi raw CGI classifier code (nullable)
-	 * @return trimmed non-empty CGI code, or {@code null} if absent or blank
-	 */
-	private static String normalizeCgi(String cgi) {
-	    if (cgi == null) {
-	        return null;
-	    }
-	    String trimmed = cgi.strip(); // strip() handles all Unicode whitespace
-	    return trimmed.isEmpty() ? null : trimmed;
-	}
 
-	/**
-	 * Returns the total number of indexed canonical records across all loaded catalogs
-	 * ({@link CatalogType#GOODS} and {@link CatalogType#OIL}).
-	 *
-	 * @return count of entries currently stored in the search index
-	 */
-	public int size() {
-	    return snapshot.entries().length;
-	}
-	
+    /**
+     * Normalizes a raw CGI classifier code by trimming whitespace
+     * and converting blank or {@code null} inputs to {@code null}.
+     *
+     * <pre>
+     * Examples:
+     *   "  01.11.11  " -> "01.11.11"
+     *   "   "          -> null
+     *   null           -> null
+     * </pre>
+     *
+     * @param cgi raw CGI classifier code (nullable)
+     * @return trimmed non-empty CGI code, or {@code null} if absent or blank
+     */
+    private static String normalizeCgi(String cgi) {
+        if (cgi == null) {
+            return null;
+        }
+        String trimmed = cgi.strip(); // strip() handles all Unicode whitespace
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    /**
+     * Returns the total number of indexed canonical records across all loaded catalogs
+     * ({@link CatalogType#GOODS} and {@link CatalogType#OIL}).
+     *
+     * @return count of entries currently stored in the search index
+     */
+    public int size() {
+        return snapshot.entries().length;
+    }
+
     /**
      * Logs the top-N most frequent catalog tokens in ready-to-copy YAML list format
      * to help spot stop-word candidates.
      *
      * <pre>
-     * - df  : Document Frequency — number (and %) of catalog entries containing the token.
-     * - idf : Inverse Document Frequency — rarity weight (low for noisy words, high for rare SKUs/brands).
+     * Metrics logged:
+     *   - df  : Document Frequency — number (and %) of catalog entries containing the token.
+     *   - idf : Inverse Document Frequency — rarity weight (low for noisy words, high for rare SKUs/brands).
      * </pre>
+     *
+     * @param index     built inverted index mapping normalized tokens to posting lists
+     * @param totalDocs total number of indexed documents across goods and oil catalogs
+     * @param limit     maximum number of top-frequency tokens to output
      */
     private void logTopFrequentTokens(Map<String, PostingList> index, int totalDocs, int limit) {
         if (!log.isInfoEnabled() || index.isEmpty() || totalDocs < 100 || limit <= 0) {
@@ -599,12 +623,9 @@ public class NomenclatureIndex {
         org.slf4j.LoggerFactory.getLogger("STOP_WORDS_DISCOVERY").info(sb.toString().stripTrailing());
     }
 
-
-    
     /**
      * Immutable point-in-time snapshot of all search index structures.
-     *
-     * <p>Bundling all three structures into a single record guarantees atomic, lock-free reads:
+     * Bundling all three structures into a single record guarantees atomic, lock-free reads:
      * concurrent search threads never see a mismatch between {@code invertedIndex} and {@code entries}
      * during a hot index rebuild.
      *
@@ -624,3 +645,5 @@ public class NomenclatureIndex {
 
     private record ScoredDoc(int docId, double score) {}
 }
+
+	

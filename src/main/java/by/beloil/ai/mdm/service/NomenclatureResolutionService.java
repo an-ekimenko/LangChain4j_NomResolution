@@ -14,44 +14,58 @@ import by.beloil.ai.mdm.retrieval.CandidateMatch;
 import by.beloil.ai.mdm.retrieval.CatalogType;
 import by.beloil.ai.mdm.retrieval.NomenclatureIndex;
 import by.beloil.ai.mdm.retrieval.TextNormalizer;
-
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import by.beloil.ai.mdm.retrieval.QdrantSemanticRetriever;
+
 
 /**
  * End-to-end orchestration pipeline for normalizing raw 1C nomenclature items
  * against canonical goods and fuel dictionaries.
+ *
+ * <pre>
+ * Resolution pipeline stages:
+ *   1. Reference Indexing : loads goods & active fuel catalogs into {@link NomenclatureIndex}
+ *   2. Fast-Path A        : rejects queries with no candidates >= {@code needs_review_min_score}
+ *   3. Fast-Path B        : auto-verifies exact normalized matches (score == 1.0) after guardrail check
+ *   4. Stage C (LLM Judge): batches borderline items to {@link NomenclatureVerifierAgent} (JSON mode)
+ *                           with batch-level {@code NEEDS_REVIEW} fallback on parse/inference failures
+ *   5. Guardrails & Save  : blocks packaging/label collisions and persists transactional checkpoints
+ * </pre>
  */
 @Slf4j
 @Singleton
 @RequiredArgsConstructor(onConstructor_ = @Inject)
 public class NomenclatureResolutionService {
+	
+	
 
     /** Maximum column length of {@code Name} in {@code dbo.MDM_Nomenclature_Dictionary}. */
     private static final int MAX_NAME_LENGTH = 100;
-    
+
     /** Stemmed markers indicating labels, packaging, or container accessories rather than the contained product. */
     private static final Set<String> PACKAGING_OR_LABEL_MARKERS = Set.of(
             "этикетк", "контрэтикетк", "наклейк", "стикер",
             "ярлык", "бирк", "крышк", "пробк", "коробк", "упаковк"
     );
-    
+
     private final TextNormalizer markerNormalizer = new TextNormalizer();
 
     private final AppConfig appConfig;
     private final NomenclatureRepository repository;
     private final NomenclatureIndex nomenclatureIndex;
+    private final QdrantSemanticRetriever qdrantRetriever;
     private final NomenclatureVerifierAgent verifierAgent;
+
 
     /**
      * Executes the full nomenclature entity resolution pipeline.
@@ -60,10 +74,11 @@ public class NomenclatureResolutionService {
      * @return total number of dictionary records persisted to {@code dbo.MDM_Nomenclature_Dictionary}
      */
     public int execute(boolean incrementalOnly) {
-        // 1. Load canonical reference catalogs and build in-memory search index
+        // 1. Load canonical reference catalogs and build in-memory & vector search indexes
         List<CanonicalGoodsItem> goods = repository.loadAllCanonicalGoods();
         List<CanonicalOilItem> oils = repository.loadAllCanonicalOil();
         nomenclatureIndex.build(goods, oils);
+        qdrantRetriever.syncCatalogIfNeeded(goods, oils);
 
         if (nomenclatureIndex.size() == 0) {
             log.warn("Reference dictionaries are empty. Aborting resolution pipeline.");
@@ -104,11 +119,11 @@ public class NomenclatureResolutionService {
                 continue;
             }
 
-            List<CandidateMatch> candidates = nomenclatureIndex.findTopCandidates(name, raw.cgi(), topK);
+            List<CandidateMatch> candidates = retrieveHybridCandidates(name, raw.cgi(), topK);
 
             // Fast-path A: No candidates above minimum threshold -> immediate REJECTED without LLM call
             if (candidates.isEmpty() || candidates.get(0).score() < needsReviewMinScore) {
-                pendingDbBatch.add(createRejectedEntity(name));
+                pendingDbBatch.add(NomenclatureDictEntity.rejected(name));
                 fastRejectedCount++;
             }
             // Fast-path B: Exact normalized match (score == 1.0) -> immediate AUTO_VERIFIED without LLM call
@@ -124,7 +139,6 @@ public class NomenclatureResolutionService {
                     fastExactCount++;
                 }
             }
-
             // Stage C: Enqueue for LLM-as-a-Judge verification
             else {
                 pendingLlmQueue.add(new PendingLlmItem(name, raw.cgi(), candidates));
@@ -143,7 +157,6 @@ public class NomenclatureResolutionService {
                 log.info("Checkpoint progress: {} records saved (exact={}, llm={}, fastRejected={})",
                         totalSaved, fastExactCount, llmVerifiedCount, fastRejectedCount);
             }
-
         }
 
         // Flush remaining LLM queue items
@@ -205,7 +218,9 @@ public class NomenclatureResolutionService {
             PendingLlmItem item = batch.get(i);
             VerificationBatchResponse.DecisionItem decision = decisions.get(itemIndex);
 
-            if (decision == null || decision.getSelectedCandidate() <= 0) {
+            if (decision == null
+                    || decision.getSelectedCandidate() <= 0
+                    || decision.getSelectedCandidate() > item.candidates().size()) {
                 resolved.add(NomenclatureDictEntity.rejected(item.rawName()));
                 continue;
             }
@@ -240,7 +255,6 @@ public class NomenclatureResolutionService {
         return resolved;
     }
 
-
     private NomenclatureDictEntity toEntity(String rawName, CandidateMatch match, DictionaryStatus status) {
         String safeCandidateName = truncateToMax(match.canonicalName(), MAX_NAME_LENGTH);
         if (match.catalogType() == CatalogType.OIL) {
@@ -248,7 +262,7 @@ public class NomenclatureResolutionService {
         }
         return NomenclatureDictEntity.forGoods(rawName, match.id(), safeCandidateName, status);
     }
-    
+
     private static String truncateToMax(String value, int maxLen) {
         if (value == null) {
             return null;
@@ -256,18 +270,13 @@ public class NomenclatureResolutionService {
         return value.length() > maxLen ? value.substring(0, maxLen) : value;
     }
 
-    private NomenclatureDictEntity createRejectedEntity(String rawName) {
-        return NomenclatureDictEntity.builder()
-        		.rawName(rawName)
-                .idMDM(0L)
-                .idMDMNomenclatureOil(BigDecimal.ZERO)
-                .status(DictionaryStatus.REJECTED)
-                .build();
-    }
-    
     /**
      * Returns {@code true} if one string explicitly refers to packaging, a label, or a cap/lid
      * while the other does not (e.g., "Контрэтикетка Керосин 200 л" vs "Керосин КО-200л.").
+     *
+     * @param rawName       unnormalized source nomenclature name
+     * @param candidateName canonical candidate name
+     * @return {@code true} if packaging/label markers differ between the two names
      */
     private boolean hasPackagingOrLabelConflict(String rawName, String candidateName) {
         Set<String> rawMarkers = extractMarkers(rawName);
@@ -294,4 +303,65 @@ public class NomenclatureResolutionService {
             String rawCgi,
             List<CandidateMatch> candidates
     ) {}
+    
+    private List<CandidateMatch> retrieveHybridCandidates(String rawName, String rawCgi, int topK) {
+        List<CandidateMatch> sparse = nomenclatureIndex.findTopCandidates(rawName, rawCgi, topK);
+
+        // Preserve O(1) exact normalized match fast-path
+        if (!sparse.isEmpty() && sparse.get(0).score() >= 0.9999) {
+            return sparse;
+        }
+
+        List<CandidateMatch> dense = qdrantRetriever.search(rawName, topK);
+        if (dense.isEmpty()) {
+            return sparse;
+        }
+
+        double denseWeight = appConfig.getNomenclature().getQdrant().getDenseWeight();
+        double sparseWeight = 1.0 - denseWeight;
+
+        Map<String, CandidateMatch> sparseMap = new java.util.LinkedHashMap<>();
+        for (CandidateMatch s : sparse) {
+            sparseMap.put(s.catalogType().name() + ":" + s.id(), s);
+        }
+
+        Map<String, CandidateMatch> denseMap = new java.util.LinkedHashMap<>();
+        for (CandidateMatch d : dense) {
+            denseMap.put(d.catalogType().name() + ":" + d.id(), d);
+        }
+
+        java.util.Set<String> allKeys = new java.util.LinkedHashSet<>();
+        allKeys.addAll(sparseMap.keySet());
+        allKeys.addAll(denseMap.keySet());
+
+        List<CandidateMatch> merged = new ArrayList<>(allKeys.size());
+        for (String key : allKeys) {
+            CandidateMatch s = sparseMap.get(key);
+            CandidateMatch d = denseMap.get(key);
+
+            double finalScore;
+            CandidateMatch base;
+            if (s != null && d != null) {
+                // Present in both sparse and dense retrieval -> weighted hybrid fusion
+                finalScore = Math.min(1.0, (s.score() * sparseWeight) + (d.score() * denseWeight));
+                base = s;
+            } else if (s != null) {
+                // Found only in sparse lexical index (e.g., rare SKU/code) -> preserve sparse score
+                finalScore = s.score();
+                base = s;
+            } else {
+                // Found only in dense vector search (e.g., pure synonym) -> preserve semantic score
+                finalScore = d.score();
+                base = d;
+            }
+
+            merged.add(new CandidateMatch(
+                    base.catalogType(), base.id(), base.canonicalName(), base.cgi(), finalScore));
+        }
+
+        merged.sort(java.util.Comparator.comparingDouble(CandidateMatch::score).reversed());
+        return merged.size() > topK ? merged.subList(0, topK) : merged;
+    }
+
+
 }

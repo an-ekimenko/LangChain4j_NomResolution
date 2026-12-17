@@ -14,8 +14,16 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.List;
 
 /**
- * Data access repository for reading reference dictionaries, unnormalized nomenclature views,
- * and persisting resolved dictionary mappings.
+ * Data access repository for reading canonical reference catalogs, querying unnormalized
+ * nomenclature views, and batch-persisting resolved dictionary mappings.
+ *
+ * <pre>
+ * Supported data flows:
+ *   - Reference loading:   {@code MDMNomenclature} (goods) and {@code NomenclatureOil} (active fuels)
+ *   - Delta ingestion:     32-hour incremental view + automated {@code REJECTED} re-evaluation union
+ *   - Historical backfill: full staging view ({@code fsv} mode) excluding resolved/locked statuses
+ *   - Batch persistence:   transactional upsert via {@link HibernateBatchExecutor}
+ * </pre>
  */
 @Slf4j
 @Singleton
@@ -28,7 +36,9 @@ public class NomenclatureRepository {
     private final AppConfig appConfig;
 
     /**
-     * Loads all active canonical goods from the configured goods dictionary table.
+     * Loads all canonical goods from the configured goods dictionary table.
+     *
+     * @return list of {@link CanonicalGoodsItem} entries with trimmed names and optional CGI codes
      */
     public List<CanonicalGoodsItem> loadAllCanonicalGoods() {
         String goodsTable = appConfig.getNomenclature().getTables().getGoodsDictionary();
@@ -54,6 +64,8 @@ public class NomenclatureRepository {
 
     /**
      * Loads active, non-deleted canonical fuel items from the configured oil dictionary table.
+     *
+     * @return list of active {@link CanonicalOilItem} entries ({@code Actual = 1} and {@code Deleted = 0})
      */
     public List<CanonicalOilItem> loadAllCanonicalOil() {
         String oilTable = appConfig.getNomenclature().getTables().getOilDictionary();
@@ -80,17 +92,18 @@ public class NomenclatureRepository {
     }
 
     /**
-     * Loads distinct unnormalized nomenclature items that either:
-     * 1) Are not yet present in the target dictionary table, OR
-     * 2) Currently have automated {@code REJECTED} status (re-evaluated on subsequent runs
-     *    in case a canonical reference record was added to MDM later).
-     * <p>
-     * Records with {@code AUTO_VERIFIED}, {@code APPROVED}, {@code NEEDS_REVIEW},
-     * or {@code MANUALLY_REJECTED} statuses are excluded.
+     * Loads distinct unnormalized nomenclature items queued for entity resolution.
+     *
+     * <pre>
+     * Inclusion & exclusion rules:
+     *   - Included: unseen raw names or entries with automated {@code REJECTED} status (deferred retry)
+     *   - Excluded: {@code AUTO_VERIFIED}, {@code APPROVED}, {@code NEEDS_REVIEW}, {@code MANUALLY_REJECTED}, or {@code NULL} status
+     * </pre>
      *
      * @param incrementalOnly if {@code true}, reads new records from {@code source_view} (32-hour delta)
-     *                        plus all existing automated {@code REJECTED} records from the target dictionary;
+     *                        combined with existing automated {@code REJECTED} records from the target dictionary;
      *                        otherwise reads the full backlog from {@code full_source_view}
+     * @return deduplicated list of {@link RawNomenclatureItem} candidates to resolve
      */
     public List<RawNomenclatureItem> loadUnprocessedNomenclature(boolean incrementalOnly) {
         var cfg = appConfig.getNomenclature();
@@ -111,7 +124,7 @@ public class NomenclatureRepository {
                               SELECT 1
                               FROM %s dict
                               WHERE dict.RawName = src.Name
-                                AND dict.Status <> 'REJECTED'
+                                AND (dict.Status IS NULL OR dict.Status <> 'REJECTED')
                           )
                         GROUP BY src.Name
 
@@ -135,7 +148,7 @@ public class NomenclatureRepository {
                           SELECT 1
                           FROM %s dict
                           WHERE dict.RawName = src.Name
-                            AND dict.Status <> 'REJECTED'
+                            AND (dict.Status IS NULL OR dict.Status <> 'REJECTED')
                       )
                     GROUP BY src.Name
                     """.formatted(sourceView, targetTable);
@@ -156,8 +169,12 @@ public class NomenclatureRepository {
 
     /**
      * Batch-persists resolved nomenclature mappings into the target dictionary table.
+     *
+     * @param entities list of resolved {@link NomenclatureDictEntity} records to merge
+     * @return total number of persisted records
      */
     public int saveResolvedBatch(List<NomenclatureDictEntity> entities) {
         return batchExecutor.saveBatch("saveNomenclatureDictBatch", entities);
     }
 }
+

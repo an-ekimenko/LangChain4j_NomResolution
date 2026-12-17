@@ -5,8 +5,18 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.Data;
 
 /**
- * Root application configuration model mapped from the external configuration file (e.g., YAML or JSON).
+ * Root application configuration model mapped from {@code config/properties.yaml}.
  * Unknown properties are ignored during deserialization to ensure forward compatibility.
+ *
+ * <pre>
+ * Configuration hierarchy:
+ *   nomenclature:
+ *     source_view / full_source_view  - 1C ERP staging SQL views
+ *     tables                          - canonical goods/fuel catalogs & target dictionary
+ *     matching                        - top-K retrieval, verification thresholds & checkpoint size
+ *     db_retry                        - exponential backoff time budgets
+ *     llm                             - Ollama endpoint, model, context window & batch parameters
+ * </pre>
  */
 @Data
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -61,6 +71,13 @@ public class AppConfig {
          */
         @JsonProperty("llm")
         private LlmConfig llm = new LlmConfig();
+        
+        /**
+         * Vector search and Qdrant connection parameters for dense semantic retrieval.
+         */
+        @JsonProperty("qdrant")
+        private QdrantConfig qdrant = new QdrantConfig();
+
     }
 
     /**
@@ -86,7 +103,7 @@ public class AppConfig {
          * Target dictionary table storing resolved raw-to-canonical mappings.
          */
         @JsonProperty("target_dictionary")
-        private String targetDictionary = "[KISjoinMDM].[dbo].[MDM_Nomenclature_Dictionary]";
+        private String targetDictionary = "[dwbeloil].[dbo].[MDM_Nomenclature_Dictionary]";
     }
 
     /**
@@ -113,13 +130,12 @@ public class AppConfig {
          */
         @JsonProperty("needs_review_min_score")
         private double needsReviewMinScore = 0.70;
-        
+
         /**
          * Number of resolved entities accumulated before flushing a batch checkpoint to SQL Server.
          */
         @JsonProperty("db_checkpoint_size")
         private int dbCheckpointSize = 100;
-
     }
 
     /**
@@ -193,4 +209,62 @@ public class AppConfig {
         @JsonProperty("max_retries")
         private int maxRetries = 3;
     }
+    
+    /**
+     * Configuration parameters for Docker Qdrant vector search and Ollama embeddings.
+     */
+    @Data
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class QdrantConfig {
+
+        /**
+         * Enables or disables dense vector retrieval via Qdrant (falls back to sparse-only when false).
+         */
+        @JsonProperty("enabled")
+        private boolean enabled = true;
+
+        /**
+         * Qdrant server hostname.
+         */
+        @JsonProperty("host")
+        private String host = "localhost";
+
+        /**
+         * Qdrant gRPC port (LangChain4j QdrantEmbeddingStore uses gRPC, default 6334).
+         */
+        @JsonProperty("port")
+        private int port = 6334;
+
+        /**
+         * Target Qdrant collection name storing canonical goods and fuel embeddings.
+         */
+        @JsonProperty("collection_name")
+        private String collectionName = "mdm_nomenclature";
+
+        /**
+         * Ollama embedding model identifier (e.g., {@code bge-m3} or {@code nomic-embed-text}).
+         */
+        @JsonProperty("embedding_model")
+        private String embeddingModel = "bge-m3";
+
+        /**
+         * Vector dimension matching the selected embedding model (1024 for bge-m3, 768 for nomic-embed-text).
+         */
+        @JsonProperty("vector_dimension")
+        private int vectorDimension = 1024;
+
+        /**
+         * Batch size used when generating embeddings and upserting points into Qdrant.
+         */
+        @JsonProperty("upsert_batch_size")
+        private int upsertBatchSize = 256;
+
+        /**
+         * Weight assigned to dense vector cosine similarity during hybrid fusion [0.0, 1.0].
+         */
+        @JsonProperty("dense_weight")
+        private double denseWeight = 0.35;
+    }
+
 }
+

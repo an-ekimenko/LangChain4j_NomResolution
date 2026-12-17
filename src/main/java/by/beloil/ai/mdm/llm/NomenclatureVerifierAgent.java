@@ -17,41 +17,48 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * LLM-as-a-Judge verifier that evaluates top-K lexical candidates for unnormalized nomenclature items
- * and returns structured match decisions.
+ * LLM-as-a-Judge verifier that evaluates top-K retrieved candidates for unnormalized nomenclature items
+ * and returns structured match decisions in compact JSON format.
+ *
+ * <pre>
+ * Verdict taxonomy:
+ *   - MATCH     : exact product, grade, dimensions, and packaging equivalence (selected_candidate >= 1)
+ *   - UNCERTAIN : plausible match lacking complete attributes; routed to NEEDS_REVIEW quarantine
+ *   - NO_MATCH  : no valid canonical match among candidates (selected_candidate = 0)
+ * </pre>
  */
 @Slf4j
 @Singleton
 @RequiredArgsConstructor(onConstructor_ = @Inject)
 public class NomenclatureVerifierAgent {
 
-	private static final String SYSTEM_PROMPT = """
-			Ты — строгий эксперт по нормализации справочников MDM (сопутствующие товары на АЗС, нефтепродукты/ГСМ).
-			Твоя задача: для каждой исходной учетной позиции выбрать ровно одного точного эталонного кандидата из её пронумерованного списка.
-			ЖЕСТКИЕ ПРАВИЛА СОПОСТАВЛЕНИЯ:
-			1. Ставь совпадение ТОЛЬКО если исходная позиция и кандидат обозначают абсолютно один и тот же товар, марку, модель, типоразмер, фасовку (вес/объем) и технические характеристики.
-			2. НИКОГДА не объединяй позиции с разными физическими размерами, резьбой, напряжением, весом, объемом или маркой топлива (например: М12 != М16, 100 г != 200 г, АИ-92 != АИ-95).
-			3. НИКОГДА не сопоставляй тару, упаковку, этикетки, контрэтикетки, наклейки или комплектующие с самим товаром (например: «Контрэтикетка Керосин 200 л», «Этикетка...», «Канистра из-под...» != «Керосин КО-200л.»).
-			4. Допустимы незначительные суффиксы варианта поставщика/упаковки в идентичном артикуле товара (например: «арт. № DC108-72» и «арт. № DC108-35»), если все остальные атрибуты продукта совпадают.
-			5. Допустимы разный порядок слов, общепринятые сокращения («неочищ.» = «неочищенный», «т/м» = «ТМ», «оцинк.» = «оцинкованный») и незначительные опечатки при совпадении всех технических параметров.
-			6. Код или группу классификатора (CGI) используй как вспомогательную подсказку, но не как безусловное доказательство.
+    private static final String SYSTEM_PROMPT = """
+            Ты — строгий эксперт по нормализации справочников MDM (сопутствующие товары на АЗС, нефтепродукты/ГСМ).
+            Твоя задача: для каждой исходной учетной позиции выбрать ровно одного точного эталонного кандидата из её пронумерованного списка.
+            ЖЕСТКИЕ ПРАВИЛА СОПОСТАВЛЕНИЯ:
+            1. Ставь совпадение ТОЛЬКО если исходная позиция и кандидат обозначают абсолютно один и тот же товар, марку, модель, типоразмер, фасовку (вес/объем) и технические характеристики.
+            2. НИКОГДА не объединяй позиции с разными физическими размерами, резьбой, напряжением, весом, объемом или маркой топлива (например: М12 != М16, 100 г != 200 г, АИ-92 != АИ-95).
+            3. НИКОГДА не сопоставляй тару, упаковку, этикетки, контрэтикетки, наклейки или комплектующие с самим товаром (например: «Контрэтикетка Керосин 200 л», «Этикетка...», «Канистра из-под...» != «Керосин КО-200л.»).
+            4. Допустимы незначительные суффиксы варианта поставщика/упаковки в идентичном артикуле товара (например: «арт. № DC108-72» и «арт. № DC108-35»), если все остальные атрибуты продукта совпадают.
+            5. Допустимы разный порядок слов, общепринятые сокращения («неочищ.» = «неочищенный», «т/м» = «ТМ», «оцинк.» = «оцинкованный») и незначительные опечатки при совпадении всех технических параметров.
+            6. Код или группу классификатора (CGI) используй как вспомогательную подсказку, но не как безусловное доказательство.
 
-			ПРАВИЛА ФОРМИРОВАНИЯ ВЕРДИКТА:
-			- Кандидат однозначно подходит -> verdict = "MATCH", selected_candidate = <номер кандидата с 1>.
-			- Кандидат близок, но есть сомнения или не хватает ключевых характеристик для 100% уверенности -> verdict = "UNCERTAIN", selected_candidate = <номер ближайшего кандидата>.
-			- Ни один кандидат не соответствует исходной позиции -> verdict = "NO_MATCH", selected_candidate = 0.
+            ПРАВИЛА ФОРМИРОВАНИЯ ВЕРДИКТА:
+            - Кандидат однозначно подходит -> verdict = "MATCH", selected_candidate = <номер кандидата с 1>.
+            - Кандидат близок, но есть сомнения или не хватает ключевых характеристик для 100% уверенности -> verdict = "UNCERTAIN", selected_candidate = <номер ближайшего кандидата>.
+            - Ни один кандидат не соответствует исходной позиции -> verdict = "NO_MATCH", selected_candidate = 0.
 
-			Отвечай ТОЛЬКО валидным JSON, строго по схеме:
-			{
-			  "decisions": [
-			    {
-			      "item_index": 1,
-			      "selected_candidate": 1,
-			      "verdict": "MATCH"
-			    }
-			  ]
-			}
-			""";
+            Отвечай ТОЛЬКО валидным JSON, строго по схеме:
+            {
+              "decisions": [
+                {
+                  "item_index": 1,
+                  "selected_candidate": 1,
+                  "verdict": "MATCH"
+                }
+              ]
+            }
+            """;
 
     private final ChatLanguageModel chatModel;
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -105,15 +112,16 @@ public class NomenclatureVerifierAgent {
 
         return sb.toString();
     }
-    
+
     /**
      * Sanitizes raw text before embedding it into an LLM prompt to prevent JSON breakage and prompt injection.
      *
-     * <p>Why this is critical: raw 1C accounting names often contain unescaped double quotes
-     * (e.g., {@code Заготовки из кладовки с/в "...}), backslashes (e.g., {@code б\у}, {@code с\в}),
-     * or line breaks. Small local models like {@code qwen2.5:7b} tend to echo those characters verbatim
-     * inside the JSON {@code "reason"} field without escaping ({@code \"} or {@code \\}),
-     * breaking the JSON syntax and causing parser failures.
+     * <pre>
+     * Why this is critical:
+     *   Raw 1C accounting names often contain unescaped double quotes (e.g., Заготовки из кладовки с/в "...),
+     *   backslashes (e.g., б\у, с\в), or line breaks. Small local models like qwen2.5:7b tend to echo those
+     *   characters verbatim inside JSON strings without escaping, breaking JSON syntax and causing parser failures.
+     * </pre>
      *
      * @param text raw string from 1C / database (nullable)
      * @return single-line string with quotes and backslashes neutralized, or empty string if {@code null}
@@ -131,7 +139,6 @@ public class NomenclatureVerifierAgent {
                    .replace('\t', ' ')
                    .trim();
     }
-
 
     private Map<Integer, VerificationBatchResponse.DecisionItem> parseResponse(
             String rawJson,
@@ -176,3 +183,4 @@ public class NomenclatureVerifierAgent {
         }
     }
 }
+

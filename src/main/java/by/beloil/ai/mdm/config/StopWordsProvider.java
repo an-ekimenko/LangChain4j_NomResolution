@@ -18,7 +18,18 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * Loads normalized low-information stop words from {@code config/stop-words.yml}.
+ * Loads and normalizes low-information domain stop words from {@code config/stop-words.yml}.
+ *
+ * <pre>
+ * Expected YAML format:
+ *   stop_words:
+ *     - "гост"
+ *     - "ту"
+ *
+ * Normalization & Resilience:
+ *   - Converts entries to lowercase ({@link Locale#ROOT}), maps {@code 'ё' -> 'е'}, and trims whitespace.
+ *   - Degrades gracefully to an empty immutable set if the file is missing, empty, or malformed.
+ * </pre>
  */
 @Slf4j
 @Singleton
@@ -28,17 +39,27 @@ public class StopWordsProvider {
 
     private final Set<String> stopWords;
 
+    /**
+     * Default Guice constructor that resolves and loads {@code config/stop-words.yml}.
+     */
     public StopWordsProvider() {
         this.stopWords = loadFromYaml();
     }
 
     /**
      * Constructor allowing explicit stop-word injection (e.g., for unit tests).
+     *
+     * @param customStopWords raw stop-word collection to normalize (nullable)
      */
     public StopWordsProvider(Set<String> customStopWords) {
         this.stopWords = (customStopWords == null) ? Set.of() : normalizeSet(customStopWords);
     }
 
+    /**
+     * Returns an unmodifiable set of normalized stop words.
+     *
+     * @return immutable set of lowercase normalized stop words
+     */
     public Set<String> getStopWords() {
         return stopWords;
     }

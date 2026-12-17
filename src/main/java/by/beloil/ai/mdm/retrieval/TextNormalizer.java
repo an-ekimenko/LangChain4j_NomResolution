@@ -14,6 +14,15 @@ import java.util.regex.Pattern;
 /**
  * Component for normalizing raw and canonical Russian/English industrial nomenclature strings
  * into clean canonical forms, stemmed word tokens, and numeric/code signatures.
+ *
+ * <pre>
+ * Normalization pipeline:
+ *   1. Lowercase ({@link Locale#ROOT}), {@code 'ё' -> 'е'}, {@code ',' -> '.'}
+ *   2. Dimension separator unification: {@code "12х50"} / {@code "12*50"} -> {@code "12x50"}
+ *   3. Punctuation stripping while preserving decimal points strictly between digits ({@code "1.5"})
+ *   4. Letter-digit boundary splitting: {@code "М12х50"} -> {@code "м 12 x 50"}, {@code "АИ92"} -> {@code "аи 92"}
+ *   5. Stop-word filtering and light Russian inflectional stemming (words >= 5 chars, min stem 4)
+ * </pre>
  */
 @Singleton
 public class TextNormalizer {
@@ -48,6 +57,11 @@ public class TextNormalizer {
 
     private final Set<String> stopWords;
 
+    /**
+     * Guice constructor injecting normalized stop words from {@link StopWordsProvider}.
+     *
+     * @param stopWordsProvider provider holding normalized domain stop words
+     */
     @Inject
     public TextNormalizer(StopWordsProvider stopWordsProvider) {
         this.stopWords = stopWordsProvider.getStopWords();
@@ -62,6 +76,9 @@ public class TextNormalizer {
 
     /**
      * Produces a cleaned, lowercase string suitable for character-level similarity (e.g., Jaro-Winkler).
+     *
+     * @param input raw or canonical nomenclature string
+     * @return normalized lowercase string, or empty string if input is {@code null} or blank
      */
     public String normalizeString(String input) {
         if (input == null || input.isBlank()) {
@@ -79,6 +96,9 @@ public class TextNormalizer {
 
     /**
      * Tokenizes raw input text into deduplicated normalized (and lightly stemmed) terms.
+     *
+     * @param input raw or canonical nomenclature string
+     * @return immutable list of deduplicated normalized tokens
      */
     public List<String> tokenize(String input) {
         return tokenizeNormalized(normalizeString(input));
@@ -86,6 +106,9 @@ public class TextNormalizer {
 
     /**
      * Tokenizes an already normalized string, avoiding redundant regex cleanup.
+     *
+     * @param normalized pre-normalized string produced by {@link #normalizeString(String)}
+     * @return immutable list of deduplicated normalized tokens
      */
     public List<String> tokenizeNormalized(String normalized) {
         if (normalized == null || normalized.isEmpty()) {
@@ -116,13 +139,16 @@ public class TextNormalizer {
      * Lightly stems pure Cyrillic words of length >= 5 by stripping common case/gender/number endings
      * while guaranteeing a remaining stem of at least 4 characters.
      *
-     * <p>Examples:
      * <pre>
-     * "ступица" / "ступицы"       -> "ступиц"
-     * "резиновая" / "резиновый"   -> "резинов"
-     * "контрэтикетка" / "...ки"   -> "контрэтикетк"
-     * "диск" / "DC108" / "100"    -> unchanged (too short or non-Cyrillic)
+     * Examples:
+     *   "ступица" / "ступицы"       -> "ступиц"
+     *   "резиновая" / "резиновый"   -> "резинов"
+     *   "контрэтикетка" / "...ки"   -> "контрэтикетк"
+     *   "диск" / "DC108" / "100"    -> unchanged (too short or non-Cyrillic)
      * </pre>
+     *
+     * @param token lowercase token to stem
+     * @return stemmed Cyrillic root, or original token if ineligible
      */
     public static String stemRussianWord(String token) {
         if (token == null || token.length() < 5 || !isPureCyrillic(token)) {
@@ -150,6 +176,9 @@ public class TextNormalizer {
 
     /**
      * Extracts numeric tokens (dimensions, voltages, weights, grades) from a token list.
+     *
+     * @param tokens list of normalized tokens
+     * @return immutable set of tokens containing at least one digit
      */
     public Set<String> extractNumericTokens(List<String> tokens) {
         if (tokens == null || tokens.isEmpty()) {
@@ -173,3 +202,4 @@ public class TextNormalizer {
         return false;
     }
 }
+

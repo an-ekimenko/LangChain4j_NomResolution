@@ -8,14 +8,33 @@ import java.util.List;
 
 /**
  * Structured JSON response returned by the Ollama LLM verifier.
+ *
+ * <pre>
+ * Expected JSON payload:
+ * {
+ *   "decisions": [
+ *     {
+ *       "item_index": 1,
+ *       "selected_candidate": 1,
+ *       "verdict": "MATCH"
+ *     }
+ *   ]
+ * }
+ * </pre>
  */
 @Data
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class VerificationBatchResponse {
 
+    /**
+     * List of per-item verification decisions corresponding to the input batch.
+     */
     @JsonProperty("decisions")
     private List<DecisionItem> decisions = List.of();
 
+    /**
+     * Single nomenclature item verification decision produced by the LLM judge.
+     */
     @Data
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class DecisionItem {
@@ -36,8 +55,9 @@ public class VerificationBatchResponse {
         @JsonProperty("verdict")
         private String verdict;
 
-        /** Brief explanation of the decision for audit/debugging. */
+        /** Brief optional explanation of the decision for audit/debugging. */
         @JsonProperty("reason")
         private String reason;
     }
 }
+

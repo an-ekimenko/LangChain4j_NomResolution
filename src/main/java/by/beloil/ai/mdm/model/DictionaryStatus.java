@@ -1,7 +1,15 @@
 package by.beloil.ai.mdm.model;
 
 /**
- * Moderation and lifecycle status of a nomenclature dictionary mapping entry.
+ * Moderation and lifecycle status of a nomenclature dictionary mapping entry
+ * persisted in {@code MDM_Nomenclature_Dictionary}.
+ *
+ * <pre>
+ * Lifecycle states:
+ *   - Active:   AUTO_VERIFIED, APPROVED
+ *   - Pending:  NEEDS_REVIEW
+ *   - Excluded: REJECTED (transient), MANUALLY_REJECTED (permanent)
+ * </pre>
  */
 public enum DictionaryStatus {
     /** Passed all automated checks (active for normalization). */
@@ -15,3 +23,4 @@ public enum DictionaryStatus {
     /** Manually rejected by MDM engineer (permanently ignored; never re-evaluated automatically). */
     MANUALLY_REJECTED
 }
+

@@ -16,7 +16,14 @@ import java.util.function.Supplier;
 
 /**
  * Utility component for executing Hibernate database read and batch write operations
- * with built-in resilience (Exponential Backoff with Jitter) and first-level cache management.
+ * with built-in resilience and first-level cache management.
+ *
+ * <pre>
+ * Resilience & Persistence Mechanics:
+ *   - Exponential Backoff with Jitter bounded by monotonic {@link System#nanoTime()} budget
+ *   - Fail-fast bypass for non-transient errors ({@link IllegalArgumentException}, {@link java.time.format.DateTimeParseException})
+ *   - Periodic {@code flush()} / {@code clear()} every {@value #DEFAULT_BATCH_SIZE} entities to prevent heap bloat
+ * </pre>
  */
 @Slf4j
 @Singleton
@@ -53,6 +60,7 @@ public class HibernateBatchExecutor {
      * @param operationName descriptive name of the batch operation for logging purposes
      * @param entities      list of JPA entities to persist; ignored if {@code null} or empty
      * @param <T>           the entity type
+     * @return number of persisted entities ({@code 0} if input is {@code null} or empty)
      */
     public <T> int saveBatch(String operationName, List<T> entities) {
         if (entities == null || entities.isEmpty()) {
@@ -64,16 +72,10 @@ public class HibernateBatchExecutor {
             try (Session session = sessionFactory.openSession()) {
                 tx = session.beginTransaction();
                 for (int i = 0; i < entities.size(); i++) {
-                	/* Copies fields from the managed entity into the session cache and marks it as modified (dirty).
-                	 * Or places the entity in the session cache as a new one (INSERT).
-                	 */
                     session.merge(entities.get(i));
                     if ((i + 1) % DEFAULT_BATCH_SIZE == 0) {
-                    	/* Synchronizes the session cache with the database.
-                    	 * DEFAULT_BATCH_SIZE records will be sent to the database’s temporary transaction log but 
-                    	 * will not be committed. 
-                    	 */
-                        session.flush(); // Completely clears the first-level cache (unbinds all objects from the session)
+                        session.flush();
+                        session.clear();
                     }
                 }
                 tx.commit();
@@ -90,7 +92,7 @@ public class HibernateBatchExecutor {
     /**
      * Resilience wrapper implementing Exponential Backoff with Jitter,
      * enforcing an overall time budget tracked via monotonic {@link System#nanoTime()}.
-     * Non-transient errors (such as argument validation or date parsing failures) fail fast without retrying.
+     * Non-transient errors fail fast without retrying.
      *
      * @param operationName descriptive name of the operation for logging purposes
      * @param action        supplier encapsulating the database operation to execute
@@ -105,10 +107,8 @@ public class HibernateBatchExecutor {
 
         while (true) {
             try {
-            	// Executes the DB action passed as Supplier<T> 
-            	return action.get();
+                return action.get();
             } catch (Exception ex) {
-                // Fail fast: parsing and invalid argument errors cannot be resolved by retrying DB queries
                 if (ex instanceof IllegalArgumentException || ex instanceof java.time.format.DateTimeParseException) {
                     throw ex;
                 }
@@ -132,5 +132,4 @@ public class HibernateBatchExecutor {
             }
         }
     }
-
 }

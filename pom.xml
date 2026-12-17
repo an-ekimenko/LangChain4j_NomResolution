@@ -35,6 +35,13 @@
             <artifactId>langchain4j-ollama</artifactId>
             <version>${langchain4j.version}</version>
         </dependency>
+        
+        <!-- Vector Database (Qdrant Integration) -->
+        <dependency>
+            <groupId>dev.langchain4j</groupId>
+            <artifactId>langchain4j-qdrant</artifactId>
+            <version>${langchain4j.version}</version>
+        </dependency>
 
         <!-- Text Processing & Similarity Utilities -->
         <dependency>
@@ -171,7 +178,7 @@
                     <archive>
                         <manifest>
                             <addDefaultImplementationEntries>true</addDefaultImplementationEntries>
-                            <mainClass>by.beloil.ai.mdm.MainLauncher</mainClass>
+                            <mainClass>by.beloil.ai.mdm.MainLauncher_Nom</mainClass>
                             <addClasspath>true</addClasspath>
                             <classpathPrefix>../${lib.dir}/</classpathPrefix>
                         </manifest>

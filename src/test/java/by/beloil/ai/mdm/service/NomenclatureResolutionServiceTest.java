@@ -8,12 +8,14 @@ import by.beloil.ai.mdm.model.DictionaryStatus;
 import by.beloil.ai.mdm.model.NomenclatureDictEntity;
 import by.beloil.ai.mdm.model.RawNomenclatureItem;
 import by.beloil.ai.mdm.repository.NomenclatureRepository;
+import by.beloil.ai.mdm.retrieval.CandidateMatch;
+import by.beloil.ai.mdm.retrieval.CatalogType;
 import by.beloil.ai.mdm.retrieval.NomenclatureIndex;
+import by.beloil.ai.mdm.retrieval.QdrantSemanticRetriever;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -24,7 +26,10 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -34,6 +39,9 @@ class NomenclatureResolutionServiceTest {
 
     @Mock
     private NomenclatureRepository repository;
+
+    @Mock
+    private QdrantSemanticRetriever qdrantRetriever;
 
     @Mock
     private NomenclatureVerifierAgent verifierAgent;
@@ -48,7 +56,15 @@ class NomenclatureResolutionServiceTest {
         // Lower auto_verify_min_score slightly so lexical matches around ~0.75-0.85 confirmed by LLM get AUTO_VERIFIED
         appConfig.getNomenclature().getMatching().setAutoVerifyMinScore(0.70);
         nomenclatureIndex = new NomenclatureIndex();
-        service = new NomenclatureResolutionService(appConfig, repository, nomenclatureIndex, verifierAgent);
+        lenient().when(qdrantRetriever.search(anyString(), anyInt())).thenReturn(List.of());
+
+        service = new NomenclatureResolutionService(
+                appConfig,
+                repository,
+                nomenclatureIndex,
+                qdrantRetriever,
+                verifierAgent
+        );
     }
 
     @Test
@@ -131,7 +147,7 @@ class NomenclatureResolutionServiceTest {
         assertEquals(BigDecimal.ZERO, saved.getIdMDMNomenclatureOil());
         assertEquals(canonicalName, saved.getCandidateName());
     }
-    
+
     @Test
     @DisplayName("Should resolve 'Заплатка резиновая... арт. № DC108-72' to canonical 'art. № DC108-35' (IdMDM=292274) with AUTO_VERIFIED status")
     void shouldAutoVerifyRubberPatchWithArticleVariant() {
@@ -173,4 +189,52 @@ class NomenclatureResolutionServiceTest {
         assertEquals(canonicalName, saved.getCandidateName());
     }
 
+    @Test
+    @DisplayName("Should retrieve semantic candidate via Qdrant when sparse lexical overlap is zero and quarantine as NEEDS_REVIEW")
+    void shouldRetrieveAndResolveCandidateViaQdrantSemanticSearch() {
+        String rawName = "Омывайка зимняя -20C 4л";
+        String canonicalName = "Жидкость стеклоомывающая низкозамерзающая -20 4 л";
+        long expectedIdMdm = 550123L;
+        appConfig.getNomenclature().getMatching().setAutoVerifyMinScore(0.92);
+
+        // Sparse index contains an unrelated item so sparse search returns nothing for rawName
+        when(repository.loadAllCanonicalGoods()).thenReturn(List.of(
+                new CanonicalGoodsItem(1L, "Болт М12х50 оцинкованный", null)
+        ));
+        when(repository.loadAllCanonicalOil()).thenReturn(List.of());
+        when(repository.loadUnprocessedNomenclature(true))
+                .thenReturn(List.of(new RawNomenclatureItem(rawName, null)));
+
+        // Qdrant dense search surfaces the synonymous canonical item with cosine score 0.88
+        when(qdrantRetriever.search(eq(rawName), anyInt())).thenReturn(List.of(
+                new CandidateMatch(CatalogType.GOODS, expectedIdMdm, canonicalName, null, 0.88)
+        ));
+
+        VerificationBatchResponse.DecisionItem matchDecision = new VerificationBatchResponse.DecisionItem();
+        matchDecision.setItemIndex(1);
+        matchDecision.setSelectedCandidate(1);
+        matchDecision.setVerdict("MATCH");
+
+        when(verifierAgent.verifyBatch(anyList())).thenReturn(Map.of(1, matchDecision));
+
+        List<NomenclatureDictEntity> capturedEntities = new ArrayList<>();
+        when(repository.saveResolvedBatch(anyList())).thenAnswer(inv -> {
+            List<NomenclatureDictEntity> batch = inv.getArgument(0);
+            capturedEntities.addAll(batch);
+            return batch.size();
+        });
+
+        int savedCount = service.execute(true);
+
+        assertEquals(1, savedCount);
+        verify(qdrantRetriever).syncCatalogIfNeeded(anyList(), anyList());
+
+        NomenclatureDictEntity saved = capturedEntities.get(0);
+        assertEquals(rawName, saved.getRawName());
+        assertEquals(expectedIdMdm, saved.getIdMDM());
+        assertEquals(canonicalName, saved.getCandidateName());
+        // Hybrid score = 0.88 * 0.35 (denseWeight) = 0.308 < 0.70 (autoVerifyMinScore) -> NEEDS_REVIEW
+        assertEquals(DictionaryStatus.NEEDS_REVIEW, saved.getStatus());
+    }
 }
+

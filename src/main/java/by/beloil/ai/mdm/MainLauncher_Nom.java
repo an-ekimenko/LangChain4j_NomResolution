@@ -99,8 +99,7 @@ public class MainLauncher_Nom {
 
     /**
      * Writes a YAML execution receipt ({@code exchange/result.yaml}) summarizing the pipeline run.
-     *
-     * <p>Creates the {@code exchange} directory relative to the application root if it does not exist,
+     * Creates the {@code exchange} directory relative to the application root if it does not exist,
      * and records the status, timestamp, affected record count, execution duration, and an optional error message.
      *
      * @param status         the final execution status (e.g., {@code "SUCCESS"} or {@code "ERROR"})
@@ -129,3 +128,4 @@ public class MainLauncher_Nom {
         }
     }
 }
+

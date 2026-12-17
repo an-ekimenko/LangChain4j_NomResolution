@@ -16,7 +16,15 @@ import java.math.BigDecimal;
 import java.util.Objects;
 
 /**
- * JPA entity representing a nomenclature dictionary entry in the {@code dbo.MDM_Nomenclature_Dictionary} table.
+ * JPA entity representing a nomenclature dictionary entry in the
+ * {@code [dwbeloil].[dbo].[MDM_Nomenclature_Dictionary]} table.
+ *
+ * <pre>
+ * Reference ID invariants (mutually exclusive):
+ *   - Goods match: {@code idMDM > 0}, {@code idMDMNomenclatureOil = 0}
+ *   - Fuel match:  {@code idMDM = 0}, {@code idMDMNomenclatureOil > 0}
+ *   - Rejected:    {@code idMDM = 0}, {@code idMDMNomenclatureOil = 0}, {@code candidateName = null}
+ * </pre>
  */
 @Entity
 @Table(name = "MDM_Nomenclature_Dictionary", schema = "dbo", catalog = "dwbeloil")
@@ -61,6 +69,12 @@ public class NomenclatureDictEntity {
 
     /**
      * Creates a dictionary entry matched against the general goods reference ({@code dbo.MDMNomenclature}).
+     *
+     * @param rawName       unnormalized source nomenclature name
+     * @param idMDM         matched canonical goods identifier ({@code IdMDM})
+     * @param candidateName canonical name of the matched goods item
+     * @param status        moderation lifecycle status
+     * @return populated {@link NomenclatureDictEntity} instance for goods
      */
     public static NomenclatureDictEntity forGoods(
             String rawName,
@@ -79,6 +93,12 @@ public class NomenclatureDictEntity {
 
     /**
      * Creates a dictionary entry matched against the fuel reference ({@code MDM.NomenclatureOil}).
+     *
+     * @param rawName              unnormalized source nomenclature name
+     * @param idMDMNomenclatureOil matched canonical petroleum identifier ({@code IdMDMNomenclatureOil})
+     * @param candidateName        canonical name of the matched fuel item
+     * @param status               moderation lifecycle status
+     * @return populated {@link NomenclatureDictEntity} instance for petroleum products
      */
     public static NomenclatureDictEntity forOil(
             String rawName,
@@ -97,6 +117,9 @@ public class NomenclatureDictEntity {
 
     /**
      * Creates a rejected dictionary entry with zeroed reference IDs and {@code null} candidate name.
+     *
+     * @param rawName unnormalized source nomenclature name
+     * @return rejected {@link NomenclatureDictEntity} instance queued for deferred re-evaluation
      */
     public static NomenclatureDictEntity rejected(String rawName) {
         return NomenclatureDictEntity.builder()
@@ -120,3 +143,4 @@ public class NomenclatureDictEntity {
         return Objects.hashCode(rawName);
     }
 }
+
