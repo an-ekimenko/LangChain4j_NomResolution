@@ -11,19 +11,21 @@ Maps raw 1C ERP product and fuel names into canonical MDM catalogs (`MDMNomencla
 ### The Problem
 Accounting records from 1C ERP arrive with inconsistent word order, abbreviations, typos, and missing classifier codes (`CGI` is `NULL` in nearly 50% of records). Furthermore, new unnormalized names often appear in staging views several days *before* the corresponding canonical card is registered in MDM.
 
-### The Solution: Non-Destructive Two-Stage Entity Resolution
-Instead of mutating source views, the service maintains a centralized mapping dictionary (`MDM_Nomenclature_Dictionary`):
+## The Solution: Non-Destructive Retrieve-and-Verify Entity Resolution
 
-1. **Candidate Retrieval (`NomenclatureIndex` & `QdrantSemanticRetriever`)**: Indexes ~652,000 canonical goods (`dbo.MDMNomenclature`) and active fuel items (`MDM.NomenclatureOil`) in memory using an inverted IDF index with lightweight Russian stemming and hybrid lexical/numeric reranking, paired with dense vector retrieval in Qdrant.
-2. **Deterministic Fast-Paths & Guardrails (`NomenclatureResolutionService`)**: Immediately approves exact normalized matches (`score == 1.0`), discards weak noise below threshold (`REJECTED`), and blocks packaging/label collisions (e.g., preventing `"Контрэтикетка Керосин 200 л"` from matching `"Керосин КО-200л."`).
-3. **LLM-as-a-Judge Verification (`NomenclatureVerifierAgent`)**: Routes borderline candidates to local Ollama (`qwen2.5:7b`) in compact JSON mode to confirm semantic and technical equivalence (`AUTO_VERIFIED`, `NEEDS_REVIEW`, or `REJECTED`).
-4. **Deferred Re-Evaluation**: Records marked `REJECTED` are automatically re-evaluated on subsequent runs so newly created MDM reference items are picked up once available, whereas `MANUALLY_REJECTED` records remain permanently ignored.
+Instead of mutating source views, the service maintains a centralized mapping dictionary (`MDM_Nomenclature_Dictionary`) built around a two-stage **Retrieve-and-Verify** pattern (`bge-m3` + `qwen2.5:7b`), where each model handles a strictly scoped task and compensates for the other's weaknesses:
 
-### Hybrid RAG Pipeline Overview
+1. **Candidate Retrieval (`NomenclatureIndex` & `QdrantSemanticRetriever`):** Indexes ~652,000 canonical goods (`dbo.MDMNomenclature`) and active fuel items (`MDM.NomenclatureOil`) using an in-memory inverted IDF index (45% IDF Dice + 30% Jaro-Winkler + 25% numeric consistency + soft CGI boost) paired with broad semantic vector search in Docker Qdrant (`bge-m3` embeddings) to filter the catalog down to top-K candidates.
+2. **Shortlist Fusion & Noise Filtering (`NomenclatureResolutionService`):** Merges sparse and dense shortlists—boosting overlapping candidates via `sparse * (1 - denseWeight) + dense * denseWeight` (`denseWeight = 0.35` by default in `config/properties.yaml`). Exact normalized matches (`score == 1.0`) pass via fast-path, while candidates whose top score falls below `needs_review_min_score` (`0.70`) are immediately discarded as `REJECTED` without spending LLM inference resources.
+3. **LLM-as-a-Judge Verification (`NomenclatureVerifierAgent`):** Routes 1 raw item alongside 5–10 top candidates into a single context window of local Ollama (`qwen2.5:7b` in compact JSON mode). Unlike `bge-m3`, `qwen2.5:7b` applies cross-item self-attention across every word, unit, and number against strict `SYSTEM_PROMPT` rules to emit `MATCH`, `UNCERTAIN`, or `NO_MATCH`.
+4. **Deterministic Post-LLM Guardrails & Deferred Re-Evaluation:** Even if `qwen2.5:7b` hallucinates a match or outputs an invalid candidate index, deterministic packaging/label collision blocks (e.g., preventing *"Контрэтикетка Керосин 200 л"* from matching *"Керосин КО-200л."*) and the `auto_verify_min_score` (`0.76`) threshold intercept errors or route ambiguous records to `NEEDS_REVIEW`. Records marked `REJECTED` are automatically re-evaluated on subsequent runs as new MDM items appear, whereas `MANUALLY_REJECTED` entries remain permanently ignored.
 
-1. **Sparse Lexical Retrieval (`NomenclatureIndex`)**: Matches exact article codes, dimensions, and Russian word stems across ~652k catalog records via an in-memory inverted IDF index.
-2. **Dense Semantic Search (`Docker Qdrant`)**: Retrieves semantically similar catalog items using dense `bge-m3` embeddings when accounting entries rely on synonyms or non-standard phrasing with low lexical overlap.
-3. **Candidate Fusion & Guardrails**: Merges sparse and dense shortlists, applies packaging/label collision blocks, and routes top candidates to the local Ollama judge (`qwen2.5:7b`).
+## Hybrid RAG Pipeline Overview
+
+1. **Sparse Lexical Retrieval (`NomenclatureIndex`):** Scores exact article codes, physical dimensions, and Russian word stems across ~652k catalog records using a weighted composite metric (45% IDF Dice + 30% Jaro-Winkler + 25% numeric/grade consistency + CGI boost).
+2. **Dense Semantic Search (Docker Qdrant):** Performs broad semantic filtering via cosine similarity over `bge-m3` embeddings when 1C entries rely on synonyms or non-standard phrasing with low lexical overlap.
+3. **Candidate Fusion & Early Cutoff:** Blends sparse and dense scores (`sparse * (1 - denseWeight) + dense * denseWeight`, default `denseWeight = 0.35`), fast-paths exact matches (`1.0`), and drops weak noise below `needs_review_min_score` (`0.70`) before LLM invocation.
+4. **Targeted LLM Audit & Guardrails:** Evaluates the top 5–10 candidates simultaneously in `qwen2.5:7b` via self-attention, then enforces packaging/label collision guards and the `auto_verify_min_score` (`0.76`) threshold before committing to `MDM_Nomenclature_Dictionary`.
 
 ```text
 [1C ERP Views] ──► Filter Active/Approved/Manual ──► [Hybrid Retrieval]
