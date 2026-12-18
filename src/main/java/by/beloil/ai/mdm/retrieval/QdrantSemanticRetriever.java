@@ -109,6 +109,16 @@ public class QdrantSemanticRetriever {
     /**
      * Searches Qdrant for top-K semantically similar canonical items.
      *
+     * <pre>
+     * Example search flow:
+     *   Input:      rawName = "Омывайка зимняя -20C 4л", topK = 5
+     *   Normalized: "омывайка зимняя 20c 4л" -> embedded via bge-m3 -> Cosine search in Qdrant (minScore = 0.50)
+     *   Output:     [
+     *                 CandidateMatch(GOODS, 550123, "Жидкость стеклоомывающая низкозамерзающая -20 4 л", null, 0.88),
+     *                 CandidateMatch(GOODS, 550129, "Стеклоомыватель зимний -20С 4л", "Автохимия", 0.84)
+     *               ]
+     * </pre>
+     *
      * @param rawName unnormalized nomenclature name
      * @param topK    maximum number of semantic matches to return
      * @return list of {@link CandidateMatch} scored by cosine similarity, or empty list on failure
@@ -155,6 +165,7 @@ public class QdrantSemanticRetriever {
         }
     }
 
+
     private void upsertAll(List<CanonicalGoodsItem> goods, List<CanonicalOilItem> oils, int batchSize) {
         List<String> batchIds = new ArrayList<>(batchSize);
         List<TextSegment> batchSegments = new ArrayList<>(batchSize);
@@ -196,12 +207,38 @@ public class QdrantSemanticRetriever {
         }
     }
 
+    /**
+     * Generates dense vector embeddings for the accumulated batch of catalog segments
+     * via {@link EmbeddingModel} ({@code bge-m3}), upserts them into Qdrant with deterministic UUIDs,
+     * and clears both staging buffers.
+     *
+     * <pre>
+     * Example batch contents (size = 2):
+     *   ids:
+     *     [0] -> "7f8b9a12-3c4d-5e6f-8a9b-0c1d2e3f4a5b"  // UUID v3 from "GOODS:10425"
+     *     [1] -> "2d4e6f80-1a3b-5c7d-9e1f-2a4b6c8d0e1f"  // UUID v3 from "OIL:42"
+     *
+     *   segments:
+     *     [0] -> TextSegment(
+     *              text = "Арахис жареный неочищенный ТМ Царский 100 г",
+     *              metadata = {catalog_type: "GOODS", id: "10425", cgi: "Орехи и сухофрукты"}
+     *            )
+     *     [1] -> TextSegment(
+     *              text = "Бензин автомобильный АИ-92-К5",
+     *              metadata = {catalog_type: "OIL", id: "42"}
+     *            )
+     * </pre>
+     *
+     * @param ids      mutable buffer of deterministic UUID point identifiers
+     * @param segments mutable buffer of catalog text segments with source metadata
+     */
     private void flushBatch(List<String> ids, List<TextSegment> segments) {
         List<Embedding> embeddings = embeddingModel.embedAll(segments).content();
         embeddingStore.addAll(ids, embeddings, segments);
         ids.clear();
         segments.clear();
     }
+
 
     private static String deterministicPointId(CatalogType type, long id) {
         String key = type.name() + ":" + id;
