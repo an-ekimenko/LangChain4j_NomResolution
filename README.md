@@ -67,6 +67,10 @@ Instead of mutating source views, the service maintains a centralized mapping di
   * Blocks false matches between packaging/labels (`этикетк`, `контрэтикетк`, `наклейк`, `стикер`, `крышк`, `упаковк`, etc.) and the underlying product (e.g., `"Контрэтикетка Керосин 200 л"` is blocked from matching `"Керосин КО-200л."`), even if the LLM hallucinates a `MATCH`.
 * **Resilient LLM Inference & Checkpoint Persistence**:
   * Sanitizes quotes and backslashes in raw 1C names before prompt construction, enforces compact JSON responses (`repeatPenalty`, `numPredict`), routes unparseable LLM batches to `NEEDS_REVIEW` fallback instead of dropping candidates, and persists database checkpoints (`db_checkpoint_size`) via `HibernateBatchExecutor` with monotonic-clock exponential backoff and jitter.
+* **Resumable & Fault-Tolerant Qdrant Catalog Sync (`QdrantSemanticRetriever`):**
+  - Synchronizes ~652,000 normalized catalog entries into Docker Qdrant using deterministic UUIDs (`GOODS:<id>` / `OIL:<id>`) and safe default micro-batches (`upsert_batch_size: 32`) tailored for local `bge-m3` memory budgets.
+  - Performs fast metadata-only existence checks (`retrieveAsync`) before invoking Ollama, skipping already indexed points so interrupted bulk syncs resume within seconds instead of re-embedding the entire catalog.
+  - Validates vector dimensions (`dim == 1024`) on both upsert and search paths, applies per-batch exponential backoff retries to survive transient Ollama runner restarts, and degrades gracefully to sparse-only retrieval when Qdrant/Ollama is unavailable.
 
 ### 📂 Project Structure & Component Responsibilities
 
