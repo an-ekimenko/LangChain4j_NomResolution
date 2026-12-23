@@ -100,7 +100,7 @@ LangChain4j_NomResolution/
   * `StopWordsProvider`: Loads and normalizes domain stop words from `config/stop-words.yml` with graceful fallback.
 * **Hybrid Retrieval & NLP (`retrieval/`)**
   * `NomenclatureIndex`: Lock-free in-memory inverted IDF index with `O(1)` exact-match fast-path and multi-factor hybrid reranking (IDF Dice + Jaro-Winkler + numeric Jaccard + CGI boost).
-  * `QdrantSemanticRetriever`: Dense vector search client backed by Docker Qdrant and Ollama embeddings (`bge-m3`), supporting deterministic UUID upserts and graceful degradation.
+  * `QdrantSemanticRetriever`: Dense vector search and resumable sync client backed by Docker Qdrant and Ollama embeddings (`bge-m3`), featuring metadata-only `retrieveAsync` deduplication, vector dimension validation (`dim == 1024`), exponential backoff batch retries, and sparse-only fallback.
   * `TextNormalizer`: Domain-aware normalizer separating letter-digit boundaries (`М12х50` -> `м 12 x 50`), preserving decimal points, and applying light Russian inflectional stemming.
   * `CandidateMatch` & `CatalogType`: Immutable candidate DTO and catalog discriminator (`GOODS` vs. `OIL`).
 * **LLM-as-a-Judge (`llm/`)**
