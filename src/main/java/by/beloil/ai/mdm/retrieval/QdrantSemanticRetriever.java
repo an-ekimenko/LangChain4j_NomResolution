@@ -15,12 +15,18 @@ import dev.langchain4j.store.embedding.EmbeddingStore;
 import io.qdrant.client.QdrantClient;
 import io.qdrant.client.QdrantGrpcClient;
 import io.qdrant.client.grpc.Collections;
+import io.qdrant.client.PointIdFactory;
+import io.qdrant.client.grpc.Points.PointId;
+
 import lombok.extern.slf4j.Slf4j;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.Collectors;
 
 /**
  * Dense semantic retriever backed by Docker Qdrant and local Ollama embeddings.
@@ -59,10 +65,19 @@ public class QdrantSemanticRetriever {
     }
 
     /**
-     * Ensures the Qdrant collection exists and synchronizes missing catalog items in batches.
+     * Ensures the target Qdrant collection exists and synchronizes catalog entries if missing or outdated.
      *
-     * @param goods canonical goods items from MDM
-     * @param oils  canonical fuel/oil items from MDM
+     * <p>Lifecycle:
+     * <pre>
+     * 1. Checks if dense retrieval is enabled and input catalogs are non-empty.
+     * 2. Creates the Qdrant collection with Cosine distance if it does not exist yet.
+     * 3. Compares existing point count against expected catalog size (accounting for skipped/blank items)
+     *    to avoid redundant 20+ minute full re-indexing on every restart.
+     * 4. Runs batched embedding generation and upsert with retry protection.
+     * </pre>
+     *
+     * @param goods canonical goods items from MDM (nullable)
+     * @param oils  canonical fuel/oil items from MDM (nullable)
      */
     public void syncCatalogIfNeeded(List<CanonicalGoodsItem> goods, List<CanonicalOilItem> oils) {
         var qdrantCfg = appConfig.getNomenclature().getQdrant();
@@ -71,13 +86,17 @@ public class QdrantSemanticRetriever {
             return;
         }
 
+        long expectedTotal = (goods != null ? goods.size() : 0L) + (oils != null ? oils.size() : 0L);
+        if (expectedTotal == 0) {
+            log.info("No canonical catalog items provided. Skipping Qdrant synchronization.");
+            return;
+        }
+
+        String collectionName = qdrantCfg.getCollectionName();
         try (QdrantClient client = new QdrantClient(
                 QdrantGrpcClient.newBuilder(qdrantCfg.getHost(), qdrantCfg.getPort(), false).build())) {
 
-            String collectionName = qdrantCfg.getCollectionName();
             boolean exists = client.collectionExistsAsync(collectionName).get();
-            long expectedTotal = (goods != null ? goods.size() : 0L) + (oils != null ? oils.size() : 0L);
-
             if (!exists) {
                 log.info("Creating Qdrant collection '{}' (dim={}, distance=Cosine)...",
                         collectionName, qdrantCfg.getVectorDimension());
@@ -90,21 +109,28 @@ public class QdrantSemanticRetriever {
                 ).get();
             } else {
                 long currentPoints = client.countAsync(collectionName).get();
-                if (currentPoints >= expectedTotal && expectedTotal > 0) {
-                    log.info("Qdrant collection '{}' already indexed ({} points). Skipping bulk upsert.",
-                            collectionName, currentPoints);
+                long minAcceptablePoints = (long) (expectedTotal * 0.995);
+                if (currentPoints >= minAcceptablePoints) {
+                    log.info("Qdrant collection '{}' already indexed ({}/{} points). Skipping sync.",
+                            collectionName, currentPoints, expectedTotal);
                     return;
                 }
-                log.info("Qdrant collection '{}' has {}/{} points. Running incremental upsert...",
+                log.info("Qdrant collection '{}' has {}/{} points. Resuming incremental sync...",
                         collectionName, currentPoints, expectedTotal);
             }
 
-            upsertAll(goods, oils, Math.max(1, qdrantCfg.getUpsertBatchSize()));
+            // Pass the active client down to skip already indexed point IDs before calling Ollama
+            upsertAll(client, collectionName, goods, oils, Math.max(1, qdrantCfg.getUpsertBatchSize()));
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            log.warn("Qdrant catalog synchronization was interrupted. Continuing with sparse-only retrieval.");
         } catch (Exception e) {
             log.warn("Failed to synchronize Qdrant catalog. Pipeline will continue with sparse-only retrieval. Cause: {}",
                     e.getMessage());
         }
     }
+
+
 
     /**
      * Searches Qdrant for top-K semantically similar canonical items.
@@ -136,6 +162,16 @@ public class QdrantSemanticRetriever {
 
         try {
             Embedding queryEmbedding = embeddingModel.embed(normalized).content();
+            float[] vector = (queryEmbedding != null) ? queryEmbedding.vector() : null;
+            int expectedDim = qdrantCfg.getVectorDimension();
+
+            // Guard against empty or malformed vectors returned when Ollama is overloaded/restarting
+            if (vector == null || vector.length != expectedDim) {
+                log.warn("Invalid embedding vector (length={}, expected={}) for '{}'. Falling back to sparse candidates.",
+                        vector != null ? vector.length : 0, expectedDim, rawName);
+                return List.of();
+            }
+
             EmbeddingSearchRequest request = EmbeddingSearchRequest.builder()
                     .queryEmbedding(queryEmbedding)
                     .maxResults(topK)
@@ -166,79 +202,246 @@ public class QdrantSemanticRetriever {
     }
 
 
-    private void upsertAll(List<CanonicalGoodsItem> goods, List<CanonicalOilItem> oils, int batchSize) {
-        List<String> batchIds = new ArrayList<>(batchSize);
-        List<TextSegment> batchSegments = new ArrayList<>(batchSize);
+
+    /**
+     * Normalizes, batches, and upserts all canonical goods and oil records into Qdrant.
+     * Logs progress periodically and retries transient Ollama runner failures per batch.
+     */
+    /**
+     * Normalizes, batches, and upserts missing canonical goods and oil records into Qdrant.
+     * Existing point IDs are filtered out in {@link #flushBatchCore} before calling Ollama,
+     * making interrupted syncs fast and resumable.
+     */
+    private void upsertAll(
+            QdrantClient client,
+            String collectionName,
+            List<CanonicalGoodsItem> goods,
+            List<CanonicalOilItem> oils,
+            int batchSize
+    ) throws Exception {
+        int effectiveBatchSize = Math.max(1, batchSize);
+        List<String> batchIds = new ArrayList<>(effectiveBatchSize);
+        List<TextSegment> batchSegments = new ArrayList<>(effectiveBatchSize);
+
+        int totalItems = (goods != null ? goods.size() : 0) + (oils != null ? oils.size() : 0);
+        int processed = 0;
 
         if (goods != null) {
             for (CanonicalGoodsItem item : goods) {
-                Metadata meta = new Metadata();
-                meta.put(META_CATALOG_TYPE, CatalogType.GOODS.name());
-                meta.put(META_ID, String.valueOf(item.id()));
-                if (item.cgi() != null && !item.cgi().isBlank()) {
-                    meta.put(META_CGI, item.cgi());
-                }
-                batchIds.add(deterministicPointId(CatalogType.GOODS, item.id()));
-                batchSegments.add(TextSegment.from(item.name(), meta));
-
-                if (batchSegments.size() >= batchSize) {
-                    flushBatch(batchIds, batchSegments);
-                }
+                processed += appendAndFlushIfReady(
+                        client, collectionName,
+                        CatalogType.GOODS, item.id(), item.name(), item.cgi(),
+                        batchIds, batchSegments, effectiveBatchSize, processed, totalItems
+                );
             }
         }
 
         if (oils != null) {
             for (CanonicalOilItem item : oils) {
-                Metadata meta = new Metadata();
-                meta.put(META_CATALOG_TYPE, CatalogType.OIL.name());
-                meta.put(META_ID, String.valueOf(item.id()));
-
-                batchIds.add(deterministicPointId(CatalogType.OIL, item.id()));
-                batchSegments.add(TextSegment.from(item.name(), meta));
-
-                if (batchSegments.size() >= batchSize) {
-                    flushBatch(batchIds, batchSegments);
-                }
+                processed += appendAndFlushIfReady(
+                        client, collectionName,
+                        CatalogType.OIL, item.id(), item.name(), null,
+                        batchIds, batchSegments, effectiveBatchSize, processed, totalItems
+                );
             }
         }
 
         if (!batchSegments.isEmpty()) {
-            flushBatch(batchIds, batchSegments);
+            flushBatchWithRetry(client, collectionName, batchIds, batchSegments);
+            log.info("Qdrant sync progress: {}/{} items (100%)", totalItems, totalItems);
+        }
+    }
+
+    private int appendAndFlushIfReady(
+            QdrantClient client,
+            String collectionName,
+            CatalogType type,
+            long id,
+            String rawName,
+            String cgi,
+            List<String> batchIds,
+            List<TextSegment> batchSegments,
+            int batchSize,
+            int processedSoFar,
+            int totalItems
+    ) throws Exception {
+        String normalized = textNormalizer.normalizeString(rawName);
+        if (normalized.isEmpty()) {
+            return 1; // Skip blank entries but count toward progress
+        }
+
+        Metadata meta = new Metadata();
+        meta.put(META_CATALOG_TYPE, type.name());
+        meta.put(META_ID, String.valueOf(id));
+        if (cgi != null && !cgi.isBlank()) {
+            meta.put(META_CGI, cgi.strip());
+        }
+
+        batchIds.add(deterministicPointId(type, id));
+        batchSegments.add(TextSegment.from(normalized, meta));
+
+        int currentTotal = processedSoFar + 1;
+        if (batchSegments.size() >= batchSize) {
+            flushBatchWithRetry(client, collectionName, batchIds, batchSegments);
+            if (currentTotal % (batchSize * 20) == 0) {
+                log.info("Qdrant sync progress: {}/{} items ({}%)",
+                        currentTotal, totalItems, (currentTotal * 100) / Math.max(1, totalItems));
+            }
+        }
+        return 1;
+    }
+    
+    /**
+     * Flushes a batch with exponential backoff, upper cap, and jitter.
+     *
+     * <p>Backoff is used because the Ollama runner process can crash due to
+     * out-of-memory (OOM) pressure during embedding generation. The progressively
+     * increasing delay gives Ollama time to restart its worker process and reload
+     * the model into memory before the next retry attempt.
+     */
+    private void flushBatchWithRetry(
+            QdrantClient client,
+            String collectionName,
+            List<String> ids,
+            List<TextSegment> segments
+    ) throws Exception {
+        int maxAttempts = 5;
+        long baseDelayMs = 2000L;
+        long maxDelayMs = 15000L; // The upper limit of the base delay (15 seconds)
+        long maxJitterMs = 500L;  // Random spread up to 500 ms
+
+        try {
+            for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                try {
+                    flushBatchCore(client, collectionName, ids, segments);
+                    return;
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw ie;
+                } catch (Exception e) {
+                    if (attempt == maxAttempts) {
+                        throw e;
+                    }
+                    long exponentialDelay = baseDelayMs * (1L << (attempt - 1));
+                    long cappedDelay = Math.min(exponentialDelay, maxDelayMs);
+                    long jitter = ThreadLocalRandom.current().nextLong(maxJitterMs + 1);
+                    long backoffMs = cappedDelay + jitter;
+
+                    log.warn("Ollama/Qdrant batch failed (attempt {}/{}), retrying in {} ms. Cause: {}",
+                            attempt, maxAttempts, backoffMs, e.getMessage());
+                    try {
+                        Thread.sleep(backoffMs);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw ie;
+                    }
+                }
+            }
+        } finally {
+            ids.clear();
+            segments.clear();
         }
     }
 
     /**
-     * Generates dense vector embeddings for the accumulated batch of catalog segments
-     * via {@link EmbeddingModel} ({@code bge-m3}), upserts them into Qdrant with deterministic UUIDs,
-     * and clears both staging buffers.
+     * Filters out already indexed point IDs, embeds only missing segments via {@link EmbeddingModel},
+     * and upserts valid vectors into the Qdrant collection.
+     *
+     * <p>Processing steps:
+     * <pre>
+     * 1. Existence check : queries Qdrant by point IDs (metadata-only) to skip already indexed items.
+     * 2. Embedding       : calls Ollama ({@code bge-m3}) only for missing segments and discards malformed
+     *                      vectors (e.g., empty arrays returned during runner restarts).
+     * 3. Upsert          : stores valid embeddings into Qdrant without clearing {@code ids} or {@code segments},
+     *                      allowing {@link #flushBatchWithRetry} to safely re-attempt on transient errors.
+     * </pre>
      *
      * <pre>
      * Example batch contents (size = 2):
      *   ids:
-     *     [0] -> "7f8b9a12-3c4d-5e6f-8a9b-0c1d2e3f4a5b"  // UUID v3 from "GOODS:10425"
-     *     [1] -> "2d4e6f80-1a3b-5c7d-9e1f-2a4b6c8d0e1f"  // UUID v3 from "OIL:42"
+     *     [0] -> "7f8b9a12-3c4d-5e6f-8a9b-0c1d2e3f4a5b"  // deterministic UUID from "GOODS:10425"
+     *     [1] -> "2d4e6f80-1a3b-5c7d-9e1f-2a4b6c8d0e1f"  // deterministic UUID from "OIL:42"
      *
      *   segments:
      *     [0] -> TextSegment(
-     *              text = "Арахис жареный неочищенный ТМ Царский 100 г",
+     *              text = "арахис жареный неочищенный тм царский 100 г",
      *              metadata = {catalog_type: "GOODS", id: "10425", cgi: "Орехи и сухофрукты"}
      *            )
      *     [1] -> TextSegment(
-     *              text = "Бензин автомобильный АИ-92-К5",
+     *              text = "бензин автомобильный аи-92-к5",
      *              metadata = {catalog_type: "OIL", id: "42"}
      *            )
      * </pre>
      *
-     * @param ids      mutable buffer of deterministic UUID point identifiers
-     * @param segments mutable buffer of catalog text segments with source metadata
+     * @param client         active gRPC client connected to Qdrant
+     * @param collectionName target Qdrant collection name
+     * @param ids            batch of deterministic UUID point identifiers (not cleared by this method)
+     * @param segments       batch of normalized catalog text segments with source metadata (not cleared by this method)
+     * @throws Exception if Qdrant retrieval/upsert or Ollama embedding generation fails
      */
-    private void flushBatch(List<String> ids, List<TextSegment> segments) {
-        List<Embedding> embeddings = embeddingModel.embedAll(segments).content();
-        embeddingStore.addAll(ids, embeddings, segments);
-        ids.clear();
-        segments.clear();
-    }
+    private void flushBatchCore(
+            QdrantClient client,
+            String collectionName,
+            List<String> ids,
+            List<TextSegment> segments
+    ) throws Exception {
 
+        if (ids.isEmpty()) {
+            return;
+        }
+
+        // 1. Query Qdrant for existing point IDs without fetching vectors or payloads (fast metadata-only check)
+        List<PointId> pointIds = ids.stream()
+                .map(id -> PointIdFactory.id(UUID.fromString(id)))
+                .toList();
+
+        Set<String> existingIds = client.retrieveAsync(collectionName, pointIds, false, false, null)
+                .get()
+                .stream()
+                .map(point -> point.getId().getUuid())
+                .collect(Collectors.toSet());
+
+        // 2. Keep only items not yet present in Qdrant
+        List<String> missingIds = new ArrayList<>(ids.size());
+        List<TextSegment> missingSegments = new ArrayList<>(segments.size());
+        for (int i = 0; i < ids.size(); i++) {
+            if (!existingIds.contains(ids.get(i))) {
+                missingIds.add(ids.get(i));
+                missingSegments.add(segments.get(i));
+            }
+        }
+
+        if (missingIds.isEmpty()) {
+            return; // Entire batch is already indexed; skip Ollama completely
+        }
+
+        // 3. Embed only missing segments
+        List<Embedding> embeddings = embeddingModel.embedAll(missingSegments).content();
+        int expectedDim = appConfig.getNomenclature().getQdrant().getVectorDimension();
+
+        List<String> validIds = new ArrayList<>(missingIds.size());
+        List<Embedding> validEmbeddings = new ArrayList<>(missingIds.size());
+        List<TextSegment> validSegments = new ArrayList<>(missingIds.size());
+
+        int count = Math.min(missingIds.size(), embeddings.size());
+        for (int i = 0; i < count; i++) {
+            Embedding emb = embeddings.get(i);
+            float[] vec = (emb != null) ? emb.vector() : null;
+
+            if (vec != null && vec.length == expectedDim) {
+                validIds.add(missingIds.get(i));
+                validEmbeddings.add(emb);
+                validSegments.add(missingSegments.get(i));
+            } else {
+                log.warn("Skipping segment '{}' due to invalid embedding length={} (expected={})",
+                        missingSegments.get(i).text(), vec != null ? vec.length : 0, expectedDim);
+            }
+        }
+
+        if (!validIds.isEmpty()) {
+            embeddingStore.addAll(validIds, validEmbeddings, validSegments);
+        }
+    }
 
     private static String deterministicPointId(CatalogType type, long id) {
         String key = type.name() + ":" + id;

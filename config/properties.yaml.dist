@@ -32,3 +32,13 @@ nomenclature:
     timeout_seconds: 180
     max_retries: 2
 
+  # Docker Qdrant vector search & Ollama embeddings
+  qdrant:
+    enabled: true
+    host: "localhost"
+    port: 6334
+    collection_name: "mdm_nomenclature"
+    embedding_model: "bge-m3"
+    vector_dimension: 1024
+    upsert_batch_size: 32
+    dense_weight: 0.35

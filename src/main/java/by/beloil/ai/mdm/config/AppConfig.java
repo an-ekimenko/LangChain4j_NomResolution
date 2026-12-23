@@ -257,7 +257,7 @@ public class AppConfig {
          * Batch size used when generating embeddings and upserting points into Qdrant.
          */
         @JsonProperty("upsert_batch_size")
-        private int upsertBatchSize = 256;
+        private int upsertBatchSize = 32;
 
         /**
          * Weight assigned to dense vector cosine similarity during hybrid fusion [0.0, 1.0].
