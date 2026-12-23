@@ -92,7 +92,7 @@ LangChain4j_NomResolution/
 #### Component Responsibilities
 
 * **Entry Point**
-  * `MainLauncher_Nom`: CLI orchestrator (default `32h` delta vs. `fsv` full backfill), Guice bootstrap, graceful `SessionFactory` shutdown, and `exchange/result.yaml` receipt writer.
+  * ***MainLauncher_Nom***: CLI orchestrator (default `32h` delta vs. `fsv` full backfill), Guice bootstrap, graceful `SessionFactory` shutdown, and `exchange/result.yaml` receipt writer.
 * **Configuration & DI (`config/`)**
   * ***AppConfig***: Strongly-typed YAML configuration model covering SQL views, matching thresholds, retry budgets, Ollama LLM, and Qdrant settings.
   * ***AIProxyModule***: Google Guice module wiring `AppConfig`, Hibernate `SessionFactory`, `OllamaChatModel` (JSON mode), `OllamaEmbeddingModel`, and `QdrantEmbeddingStore`.
