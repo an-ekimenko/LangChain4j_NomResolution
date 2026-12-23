@@ -94,23 +94,23 @@ LangChain4j_NomResolution/
 * **Entry Point**
   * `MainLauncher_Nom`: CLI orchestrator (default `32h` delta vs. `fsv` full backfill), Guice bootstrap, graceful `SessionFactory` shutdown, and `exchange/result.yaml` receipt writer.
 * **Configuration & DI (`config/`)**
-  * `AppConfig`: Strongly-typed YAML configuration model covering SQL views, matching thresholds, retry budgets, Ollama LLM, and Qdrant settings.
-  * `AIProxyModule`: Google Guice module wiring `AppConfig`, Hibernate `SessionFactory`, `OllamaChatModel` (JSON mode), `OllamaEmbeddingModel`, and `QdrantEmbeddingStore`.
-  * `AppPathResolver`: Resolves external `config/`, `logs/`, and `exchange/` paths consistently across packaged JAR and IDE runs.
-  * `StopWordsProvider`: Loads and normalizes domain stop words from `config/stop-words.yml` with graceful fallback.
+  * **AppConfig**: Strongly-typed YAML configuration model covering SQL views, matching thresholds, retry budgets, Ollama LLM, and Qdrant settings.
+  * **AIProxyModule**: Google Guice module wiring `AppConfig`, Hibernate `SessionFactory`, `OllamaChatModel` (JSON mode), `OllamaEmbeddingModel`, and `QdrantEmbeddingStore`.
+  * **AppPathResolver**: Resolves external `config/`, `logs/`, and `exchange/` paths consistently across packaged JAR and IDE runs.
+  * **StopWordsProvider**: Loads and normalizes domain stop words from `config/stop-words.yml` with graceful fallback.
 * **Hybrid Retrieval & NLP (`retrieval/`)**
-  * `NomenclatureIndex`: Lock-free in-memory inverted IDF index with `O(1)` exact-match fast-path and multi-factor hybrid reranking (IDF Dice + Jaro-Winkler + numeric Jaccard + CGI boost).
-  * `QdrantSemanticRetriever`: Dense vector search and resumable sync client backed by Docker Qdrant and Ollama embeddings (`bge-m3`), featuring metadata-only `retrieveAsync` deduplication, vector dimension validation (`dim == 1024`), exponential backoff batch retries, and sparse-only fallback.
-  * `TextNormalizer`: Domain-aware normalizer separating letter-digit boundaries (`М12х50` -> `м 12 x 50`), preserving decimal points, and applying light Russian inflectional stemming.
-  * `CandidateMatch` & `CatalogType`: Immutable candidate DTO and catalog discriminator (`GOODS` vs. `OIL`).
+  * **NomenclatureIndex**: Lock-free in-memory inverted IDF index with `O(1)` exact-match fast-path and multi-factor hybrid reranking (IDF Dice + Jaro-Winkler + numeric Jaccard + CGI boost).
+  * **QdrantSemanticRetriever**: Dense vector search and resumable sync client backed by Docker Qdrant and Ollama embeddings (`bge-m3`), featuring metadata-only `retrieveAsync` deduplication, vector dimension validation (`dim == 1024`), exponential backoff batch retries, and sparse-only fallback.
+  * **TextNormalizer**: Domain-aware normalizer separating letter-digit boundaries (`М12х50` -> `м 12 x 50`), preserving decimal points, and applying light Russian inflectional stemming.
+  * **CandidateMatch** & **CatalogType**: Immutable candidate DTO and catalog discriminator (`GOODS` vs. `OIL`).
 * **LLM-as-a-Judge (`llm/`)**
-  * `NomenclatureVerifierAgent`: Batched LangChain4j judge enforcing strict technical/packaging matching rules, prompt sanitization, and candidate index bounds checking.
-  * `VerificationRequest` & `VerificationBatchResponse`: Structured input/output contracts for deterministic JSON inference.
+  * **NomenclatureVerifierAgent**: Batched LangChain4j judge enforcing strict technical/packaging matching rules, prompt sanitization, and candidate index bounds checking.
+  * **VerificationRequest** & **VerificationBatchResponse**: Structured input/output contracts for deterministic JSON inference.
 * **Orchestration & Persistence (`service/`, `repository/`, `hibernate/`, `model/`)**
-  * `NomenclatureResolutionService`: Coordinates hybrid candidate fusion, fast-path bypasses, LLM batching, packaging/label guardrails, and DB checkpoints.
-  * `NomenclatureRepository`: Native SQL streaming loader for canonical catalogs and delta/`REJECTED` union queries.
-  * `HibernateBatchExecutor`: Transactional batch merge executor with periodic `flush()`/`clear()` and monotonic exponential backoff with jitter.
-  * `NomenclatureDictEntity` & `DictionaryStatus`: JPA entity with mutually exclusive `IdMDM` / `IdMDMNomenclatureOil` invariants and 5-state moderation lifecycle.
+  * **NomenclatureResolutionService**: Coordinates hybrid candidate fusion, fast-path bypasses, LLM batching, packaging/label guardrails, and DB checkpoints.
+  * **NomenclatureRepository**: Native SQL streaming loader for canonical catalogs and delta/`REJECTED` union queries.
+  * **HibernateBatchExecutor**: Transactional batch merge executor with periodic `flush()`/`clear()` and monotonic exponential backoff with jitter.
+  * **NomenclatureDictEntity** & `DictionaryStatus`: JPA entity with mutually exclusive `IdMDM` / `IdMDMNomenclatureOil` invariants and 5-state moderation lifecycle.
 
 ### 🛠 Tech Stack
 
